@@ -1,0 +1,94 @@
+# U1 SpoolRelay
+
+**Never lose a 4-colour print to an empty spool.**
+
+SpoolRelay is a browser-local planner for the [Snapmaker U1](https://www.snapmaker.com/) four-toolhead
+3D printer. Drop in a sliced `.gcode` file and it tells you **which toolhead runs dry, at which layer,
+and which spare spool should relay in** — then exports G-code with the pauses already inserted at clean
+layer boundaries, plus a printable job sheet.
+
+![SpoolRelay planner](docs/screenshot-planner.png)
+
+## Why this exists
+
+On a single-nozzle AMS machine, one spool feeds everything, so "total filament" is the number that
+matters. On the U1, **four spools drain in parallel at different rates**. A job can need a modest
+326 g total while T1 quietly runs dry at layer 81 of 140 — three hours into an overnight print.
+Slicers report totals per filament, but not the *when*. SpoolRelay computes the when for every head
+and turns leftover spools from a liability into a plan.
+
+## What it does
+
+1. **Parses** multi-tool G-code (Snapmaker Orca / OrcaSlicer / PrusaSlicer style): net extrusion per
+   toolhead with retraction accounting, absolute (M82) and relative (M83) E modes, `G92` resets,
+   prime-tower segments, layer markers, tool temperatures and slicer metadata.
+2. **Converts** extrusion to grams with per-material densities (PLA, PETG, ABS, ASA, TPU, PA-CF, …)
+   and builds a cumulative consumption curve per head.
+3. **Optimises** spare-spool assignment across all four heads — exhaustive search minimising, in
+   order: uncovered grams (print fails), number of pauses, colour mismatches, leftover waste.
+   Compatibility is enforced: same material family, nozzle-temp window within 20 °C, optional
+   exact-colour requirement. Incompatible spares are reported, never silently assigned.
+4. **Exports** pause-ready G-code (`PAUSE` / `M600` / `M25`, your choice) with an `M117` prompt
+   naming the spool to load, inserted *before* the layer where capacity runs out — never
+   mid-extrusion — plus a Markdown job sheet.
+
+Everything runs locally in the browser. No account, no upload, works offline.
+
+## Try it
+
+```bash
+npm run serve        # then open http://localhost:8000
+```
+
+Or just open `index.html` from any static host. Two demo jobs are built in (a 4-colour print where
+T1 and T3 both run dry, and a 2-colour coaster), and the same files live in
+[`samples/`](samples/) so you can inspect exactly what the parser sees.
+
+## Demo walkthrough (30 seconds)
+
+1. The 4-colour demo loads automatically: T0 needs 199.3 g (260 g loaded ✅), T1 needs 61.3 g
+   (38 g loaded ⛔), T3 needs 25.2 g (14 g loaded ⛔).
+2. SpoolRelay assigns the orange leftover to T1 (pause at **layer 81**) and the ivory leftover to
+   T3 (pause at **layer 126**), and rejects the 500 g PETG spool as incompatible with PLA heads.
+3. **Export pause-ready G-code** — diff it against the original and you'll find exactly two
+   commented pause blocks at layer boundaries.
+
+## Tests
+
+```bash
+npm test             # 11 tests, node:test, zero dependencies
+```
+
+Covered: parser totals vs. the slicer metadata trailer, retraction cancellation, absolute-E/G92
+handling, runout-layer interpolation, assignment optimality (fewest pauses, colour before waste),
+infeasibility reporting, strict-colour mode, pause insertion placement, and an end-to-end plan on
+the bundled demo file.
+
+## Honest limits
+
+- Built and tested **without a physical U1**, against Snapmaker Orca-style G-code structure and
+  bundled demo files. If you own a U1, a validation print of the exported pause G-code is the single
+  most valuable contribution — please report the result.
+- Gram figures are exact for the extrusion the slicer commanded; real consumption also depends on
+  your purge/prime settings already being in the file (they are, if you sliced with them).
+- Print-time estimates derive from feedrates and ignore acceleration, so treat "≈36 min in" as a
+  planning guide, not a promise.
+- Weigh your spools. The plan is only as good as the remaining-grams numbers you enter; leave a
+  few grams of margin on overnight jobs.
+
+## Project layout
+
+```
+index.html            the app (static, no build step)
+assets/core.js        parser + planner (pure, dependency-free, unit-tested)
+assets/app.js         UI wiring
+assets/styles.css
+samples/              demo G-code files
+tools/make-samples.mjs  regenerates the samples
+tests/core.test.mjs
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE). Independent community project; not affiliated with Snapmaker.
+Built for the Snapmaker U1 Innovation Fund, Phase 2.

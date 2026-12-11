@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>U1 SpoolRelay — never lose a 4-colour print to an empty spool</title>
+<meta name="description" content="Plan spare-spool relays across all four Snapmaker U1 toolheads from your sliced G-code, and export pause-ready G-code. Runs 100% in your browser.">
+<link rel="stylesheet" href="assets/styles.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><circle cx='50' cy='50' r='42' fill='%230e7490'/><circle cx='50' cy='50' r='16' fill='%23f8fafc'/></svg>">
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap topbar-in">
+    <div class="brand"><span class="logo" aria-hidden="true"></span> U1 <strong>SpoolRelay</strong></div>
+    <nav>
+      <a href="#planner">Planner</a><a href="#how">How it works</a><a href="#tech">Technical notes</a>
+      <span class="badge">Innovation Fund · Phase 2</span>
+    </nav>
+  </div>
+</header>
+
+<section class="hero">
+  <div class="wrap">
+    <p class="eyebrow">For the Snapmaker U1 · four toolheads, zero surprises</p>
+    <h1>Never lose a 4-colour print<br>to an empty spool.</h1>
+    <p class="lede">Your slicer tells you how much filament a job needs. It doesn't tell you that
+    <strong>T1 runs dry at layer 81</strong> while you're asleep. SpoolRelay reads your sliced G-code,
+    builds a consumption curve for every toolhead, plans which spare spool relays in on which head —
+    and exports G-code with the pauses already inserted at clean layer boundaries.</p>
+    <div class="hero-actions">
+      <button class="btn primary" id="btn-sample4">▶ Try the 4-colour demo</button>
+      <button class="btn" id="btn-sample2">2-colour coaster</button>
+      <label class="btn file-btn">Open your .gcode<input type="file" id="file-input" accept=".gcode,.gco,.txt" hidden></label>
+    </div>
+    <p class="privacy">🔒 100% local — your G-code never leaves this browser tab. No account, no upload, works offline.</p>
+    <div class="stats" id="job-stats" aria-live="polite"></div>
+  </div>
+</section>
+
+<main class="wrap" id="planner">
+  <div class="grid">
+    <section class="panel controls" aria-label="Spool setup">
+      <h2>1 · Spools loaded on the U1</h2>
+      <p class="hint">Remaining grams on each head right now. Weigh the spool and subtract the empty-spool weight, or estimate from the slicer history.</p>
+      <div id="heads"></div>
+
+      <h2 class="spaced">2 · Spare &amp; leftover spools</h2>
+      <p class="hint">SpoolRelay assigns spares to heads for you — same material family, sane temperature window, fewest pauses, least waste.</p>
+      <div id="spares"></div>
+      <button class="btn small" id="btn-add-spare">+ Add spare spool</button>
+
+      <h2 class="spaced">3 · Options</h2>
+      <label class="opt">Pause command
+        <select id="opt-command">
+          <option value="PAUSE" selected>PAUSE (Klipper)</option>
+          <option value="M600">M600 (filament change)</option>
+          <option value="M25">M25 (pause print)</option>
+        </select>
+      </label>
+      <label class="opt check"><input type="checkbox" id="opt-strict-color"> Require exact colour match for relays</label>
+      <label class="opt">Filament price (per kg, for cost readout)
+        <input type="number" id="opt-price" value="22" min="0" step="1">
+      </label>
+    </section>
+
+    <section class="panel results" aria-label="Relay plan">
+      <h2>Relay plan</h2>
+      <div id="verdict" aria-live="polite"></div>
+      <div id="head-cards"></div>
+      <h3>Consumption per toolhead</h3>
+      <div id="chart" role="img" aria-label="Cumulative filament consumption chart per toolhead"></div>
+      <div id="legend" class="legend"></div>
+      <h3>Pause schedule</h3>
+      <div id="pause-table"></div>
+      <div id="warnings"></div>
+      <div class="export-row">
+        <button class="btn primary" id="btn-export-gcode">⬇ Export pause-ready G-code</button>
+        <button class="btn" id="btn-export-sheet">⬇ Job sheet (.md)</button>
+        <button class="btn" id="btn-copy">Copy summary</button>
+      </div>
+      <p class="hint">Pauses are inserted <em>before</em> the layer where a spool runs dry — never mid-extrusion.
+      Always test on a short print first; SpoolRelay is a planning aid, not a substitute for watching the first relay.</p>
+    </section>
+  </div>
+
+  <section id="how" class="how">
+    <h2>How it works</h2>
+    <div class="how-grid">
+      <article><span>1</span><h3>Parse</h3><p>Net extrusion is tracked per toolhead (retractions cancel out), across absolute/relative E modes, G92 resets and prime-tower segments — then converted to grams with real material densities.</p></article>
+      <article><span>2</span><h3>Optimise</h3><p>Every compatible assignment of your spare spools to the four heads is searched. The winner minimises uncovered grams first, then pauses, then waste, then colour mismatches.</p></article>
+      <article><span>3</span><h3>Relay</h3><p>Each swap is scheduled at the exact layer boundary where capacity runs out, and written into the exported G-code with an on-screen <code>M117</code> prompt naming the spool to load.</p></article>
+    </div>
+  </section>
+
+  <section id="tech" class="tech">
+    <h2>Technical notes</h2>
+    <ul>
+      <li><strong>Why four heads change everything:</strong> on a single-nozzle AMS machine one spool feeds everything; on the U1 four spools drain in parallel at different rates, so “total filament” hides four independent runout risks.</li>
+      <li><strong>Compatibility rules:</strong> same material family (PLA ≠ PETG), nozzle-temperature window within 20 °C, optional exact-colour requirement. Incompatible spares are reported, never silently assigned.</li>
+      <li><strong>Verified logic:</strong> the parser/planner core is dependency-free and covered by unit tests (<code>npm test</code>) — including retraction accounting, absolute-E resets, runout interpolation and assignment optimality on known cases.</li>
+      <li><strong>Honest limits:</strong> built and tested without a physical U1, against Snapmaker Orca-style G-code and bundled demo files. Print-time estimates come from feedrates and ignore acceleration; gram figures are exact for the extrusion the slicer commanded.</li>
+    </ul>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">U1 SpoolRelay · open source (MIT) · independent community project, not affiliated with Snapmaker ·
+  Built for the Snapmaker U1 Innovation Fund, Phase 2.</div>
+</footer>
+
+<div id="drop-overlay">Drop your .gcode anywhere</div>
+<script type="module" src="assets/app.js"></script>
+</body>
+</html>
