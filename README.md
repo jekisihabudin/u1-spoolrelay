@@ -13,7 +13,7 @@ layer boundaries, plus a printable job sheet.
 
 On a single-nozzle AMS machine, one spool feeds everything, so "total filament" is the number that
 matters. On the U1, **four spools drain in parallel at different rates**. A job can need a modest
-326 g total while T1 quietly runs dry at layer 81 of 140 — three hours into an overnight print.
+326 g total while T1 quietly runs dry during layer 82 of 140 — about 35 minutes into an overnight print.
 Slicers report totals per filament, but not the *when*. SpoolRelay computes the when for every head
 and turns leftover spools from a liability into a plan.
 
@@ -24,12 +24,13 @@ and turns leftover spools from a liability into a plan.
    prime-tower segments, layer markers, tool temperatures and slicer metadata.
 2. **Converts** extrusion to grams with per-material densities (PLA, PETG, ABS, ASA, TPU, PA-CF, …)
    and builds a cumulative consumption curve per head.
-3. **Optimises** spare-spool assignment across all four heads — exhaustive search minimising, in
+3. **Optimises** spare-spool assignment across all four heads — exhaustive search over the first
+   10 spares (any beyond that are reported as not considered) minimising, in
    order: uncovered grams (print fails), number of pauses, colour mismatches, leftover waste.
    Compatibility is enforced: same material family, nozzle-temp window within 20 °C, optional
    exact-colour requirement. Incompatible spares are reported, never silently assigned.
 4. **Exports** pause-ready G-code (`PAUSE` / `M600` / `M25`, your choice) with an `M117` prompt
-   naming the spool to load, inserted *before* the layer where capacity runs out — never
+   naming the spool to load, inserted *before* the layer in which capacity runs out — never
    mid-extrusion — plus a Markdown job sheet.
 
 Everything runs locally in the browser. No account, no upload, works offline.
@@ -48,30 +49,35 @@ T1 and T3 both run dry, and a 2-colour coaster), and the same files live in
 
 1. The 4-colour demo loads automatically: T0 needs 199.3 g (260 g loaded ✅), T1 needs 61.3 g
    (38 g loaded ⛔), T3 needs 25.2 g (14 g loaded ⛔).
-2. SpoolRelay assigns the orange leftover to T1 (pause at **layer 81**) and the ivory leftover to
-   T3 (pause at **layer 126**), and rejects the 500 g PETG spool as incompatible with PLA heads.
+2. SpoolRelay assigns the orange leftover to T1 (pause **before layer 82**, the layer it would
+   run dry in) and the ivory leftover to T3 (pause **before layer 127**), and rejects the 500 g
+   PETG spool as incompatible with PLA heads.
 3. **Export pause-ready G-code** — diff it against the original and you'll find exactly two
    commented pause blocks at layer boundaries.
 
 ## Tests
 
 ```bash
-npm test             # 11 tests, node:test, zero dependencies
+npm test             # 38 tests, node:test, zero dependencies
 ```
 
 Covered: parser totals vs. the slicer metadata trailer, retraction cancellation, absolute-E/G92
-handling, runout-layer interpolation, assignment optimality (fewest pauses, colour before waste),
-infeasibility reporting, strict-colour mode, pause insertion placement, and an end-to-end plan on
-the bundled demo file.
+handling, G91/E-format parsing, layer-marker variants, pause-before-runout-layer placement (including a start-G-code purge
+before layer 1),
+assignment optimality (fewest pauses, colour before waste), infeasibility and spare-cap reporting,
+strict-colour mode, pause-block sanitisation, and an end-to-end plan on the bundled demo file.
 
 ## Honest limits
 
 - Built and tested **without a physical U1**, against Snapmaker Orca-style G-code structure and
-  bundled demo files. If you own a U1, a validation print of the exported pause G-code is the single
+  bundled demo files. The bundled demos are **synthetic planner fixtures, not printable slices**
+  (extrusion geometry is not realistic) — validate on a small file you sliced yourself. If you own a U1, a validation print of the exported pause G-code is the single
   most valuable contribution — please report the result.
 - Gram figures are exact for the extrusion the slicer commanded; real consumption also depends on
   your purge/prime settings already being in the file (they are, if you sliced with them).
-- Print-time estimates derive from feedrates and ignore acceleration, so treat "≈36 min in" as a
+  Layer numbers are 1-based, matching slicer previews; a relay pauses before the layer in
+  which the spool would run dry, so a few tenths of a gram may remain on the old spool.
+- Print-time estimates derive from feedrates and ignore acceleration, so treat "≈35 min in" as a
   planning guide, not a promise.
 - Weigh your spools. The plan is only as good as the remaining-grams numbers you enter; leave a
   few grams of margin on overnight jobs.

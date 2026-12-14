@@ -39,7 +39,13 @@ export function gramsToMm(grams, material = "PLA") {
 
 const TOOL_RE = /^T(\d+)\b/;
 const MOVE_RE = /^G[01]\b/;
-const PARAM_RE = /([A-Z])(-?\d+(?:\.\d+)?)/g;
+// Scientific notation ("E1e-1", uppercased to E1E-1 before parsing)
+// needs the exponent arm, or the value is read as E1 then overwritten
+// by a phantom E-1 param. The exponent sign is required and must not
+// be followed by ".<digit>", so glued params stay unambiguous:
+// "G1X10Y10E5" is X10 Y10 E5 (no sign), and "G1X10E-0.8" is X10 with
+// a glued E-0.8 retract, not X=10e-0.
+const PARAM_RE = /([A-Z])([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:E[+-]\d+(?!\.\d))?)/g;
 
 function parseParams(code) {
   const out = {};
@@ -70,43 +76,106 @@ export function parseGcode(text) {
 
   let currentTool = 0;
   let absoluteE = true;
+  let absoluteXYZ = true;
   let pos = { x: 0, y: 0, z: 0 };
   let feedMmMin = 1500;
   let timeSec = 0;
-  let layerIndex = -1;
+  // Layer numbers are 1-based, matching slicer previews: the first
+  // LAYER_CHANGE starts layer 1. `layers` holds one start-of-layer
+  // snapshot per layer (cumulative consumption *before* that layer)
+  // plus one final end-of-print snapshot. A spool that runs dry
+  // during layer N must pause before layer N starts, so runoutPoint
+  // needs the start snapshot of N, not the end snapshot of N.
+  let layerIndex = 0;
   let inPrimeTower = false;
   let primeTowerMm = 0;
+  const primeTowerMmByTool = {};
   const layers = []; // { index, z, line, timeSec, cumMm: {tool: mm} }
   const metadata = {};
   let toolchanges = 0;
   let moves = 0;
 
-  const snapshotLayer = (lineNo) => {
+  const snapshotLayer = (lineNo, end = false) => {
     const cumMm = {};
     for (const [t, s] of tools) cumMm[t] = s.netMm;
-    layers.push({ index: layerIndex, z: pos.z, line: lineNo, timeSec, cumMm });
+    layers.push({ index: layerIndex, z: pos.z, line: lineNo, timeSec, cumMm, ...(end ? { end: true } : { start: true }) });
+  };
+
+  // Start G-code often extrudes a purge line BEFORE the first layer
+  // marker, so the layer-1 snapshot already includes that consumption.
+  // A spool with less than the purge on it then "ran dry during
+  // layer 1" and the pause was inserted at the marker — after the
+  // purge had already starved. Record a zero-consumption point at the
+  // first pre-layer extrusion line so the pause lands before the purge.
+  const notePreLayerExtrusion = (lineNo, delta) => {
+    if (layerIndex === 0 && delta > 0 && layers.length === 0) {
+      layers.push({ index: 1, z: pos.z, line: lineNo, timeSec, cumMm: {}, start: true });
+    }
   };
 
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     const semi = raw.indexOf(";");
-    const code = (semi >= 0 ? raw.slice(0, semi) : raw).trim().toUpperCase();
+    // Normalize command spelling before dispatch: host-processed files
+    // carry "N123 ... *45" line numbers/checksums, some slicers emit
+    // zero-padded "G01" or glue params to the command ("G1X10Y10E5",
+    // "G92E0", "M104S210T1"). Unnormalized, those lines silently parse
+    // as nothing and extrusion is undercounted with no warning.
+    const code = (semi >= 0 ? raw.slice(0, semi) : raw).trim().toUpperCase()
+      .replace(/^N\d+\s*/, "")
+      .replace(/\*\d+\s*$/, "")
+      .replace(/^G0+(\d)/, "G$1")
+      .replace(/^([GMT]\d+)(?=[A-Z])/, "$1 ");
     const comment = semi >= 0 ? raw.slice(semi + 1).trim() : "";
 
     if (comment) {
       const lc = comment.toUpperCase();
-      if (lc.startsWith("LAYER_CHANGE") || /^LAYER[:\s]/.test(lc) || lc.startsWith("BEFORE_LAYER_CHANGE")) {
-        if (layerIndex >= 0) snapshotLayer(i);
+      // A layer marker is LAYER_CHANGE (Orca/Prusa), CHANGE_LAYER
+      // (Bambu Studio), LAYER:<n> (Cura), or "layer <n>" (Simplify3D).
+      // Missing CHANGE_LAYER collapsed a Bambu slice to one layer, so
+      // every runout paused at the top of the file. Anything looser
+      // also matches Orca's per-layer info line
+      // "; layer num/total_layer_count: 1/140" sitting right under
+      // LAYER_CHANGE, counting every layer twice and doubling every
+      // reported runout layer number.
+      const isLayerMarker = (s) =>
+        s.startsWith("LAYER_CHANGE") || s.startsWith("CHANGE_LAYER") ||
+        /^LAYER:\s*\d/.test(s) || /^LAYER\s+\d+\b/.test(s);
+      // PrusaSlicer emits BEFORE_LAYER_CHANGE as its layer marker, but
+      // some profiles emit it before a LAYER_CHANGE marker, with
+      // toolchange/temperature/travel lines in between. Only count
+      // BEFORE_LAYER_CHANGE when no real marker follows before the
+      // layer's content starts, otherwise every layer counts twice.
+      // (A fixed 10-line lookahead double-counted when custom
+      // toolchange G-code pushed LAYER_CHANGE further down.) Content
+      // starting — a TYPE/FEATURE segment or a printing move — means
+      // BEFORE was the marker; retracts (E-only) do not count.
+      let isBeforeMarker = false;
+      if (lc.startsWith("BEFORE_LAYER_CHANGE")) {
+        isBeforeMarker = true;
+        for (let j = i + 1; j < Math.min(lines.length, i + 101); j++) {
+          const aheadRaw = lines[j];
+          const aheadSemi = aheadRaw.indexOf(";");
+          const ahead = (aheadSemi >= 0 ? aheadRaw.slice(aheadSemi + 1) : "").trim().toUpperCase();
+          if (isLayerMarker(ahead)) { isBeforeMarker = false; break; }
+          if (ahead.startsWith("AFTER_LAYER_CHANGE") || ahead.startsWith("BEFORE_LAYER_CHANGE")) break;
+          if (/^(?:TYPE|FEATURE):/.test(ahead)) break;
+          const aheadCode = (aheadSemi >= 0 ? aheadRaw.slice(0, aheadSemi) : aheadRaw)
+            .trim().toUpperCase().replace(/^N\d+\s*/, "").replace(/^G0+(\d)/, "G$1");
+          if (/^G[0-3]\b/.test(aheadCode)) {
+            const eMatch = aheadCode.match(/E([+-]?(?:\d+(?:\.\d*)?|\.\d+))/);
+            if (eMatch && parseFloat(eMatch[1]) > 0 && /[XY][+-]?[\d.]/.test(aheadCode)) break;
+          }
+        }
+      }
+      if (isLayerMarker(lc) || isBeforeMarker) {
         layerIndex++;
-        if (layers.length && layers[layers.length - 1].index === layerIndex) layers.pop();
-        // record start of the new layer (cumulative so far)
-        const cumMm = {};
-        for (const [t, s] of tools) cumMm[t] = s.netMm;
-        layers.push({ index: layerIndex, z: pos.z, line: i, timeSec, cumMm, start: true });
-      } else if (lc.includes("TYPE:PRIME TOWER") || lc.includes("TYPE:WIPE TOWER") || lc.includes("TYPE:SKIRT/BRIM")) {
+        snapshotLayer(i);
+      } else if (/^(?:TYPE|FEATURE):/.test(lc)) {
+        // Prusa marks segments ";TYPE:Prime tower"; Orca/Bambu use
+        // "; FEATURE: Prime tower" for the same thing. Reading only
+        // TYPE: reported 0 g prime tower for real Orca slices.
         inPrimeTower = lc.includes("TOWER");
-      } else if (lc.startsWith("TYPE:")) {
-        inPrimeTower = false;
       }
       // slicer metadata, e.g. "; filament used [g] = 12.3, 4.5"
       const meta = comment.match(/^([a-z_ ]+\[[a-z]+\]|[a-z_]+)\s*=\s*(.+)$/i);
@@ -127,9 +196,22 @@ export function parseGcode(text) {
       toolState(t);
       continue;
     }
-    if (code.startsWith("M82")) { absoluteE = true; continue; }
-    if (code.startsWith("M83")) { absoluteE = false; continue; }
-    if (code.startsWith("G92")) {
+    if (/^G4\b/.test(code)) {
+      // Dwell: G4 S<seconds> / P<milliseconds>. Ignoring it undercounts
+      // print time, so every pause clock after a dwell (heat-soak,
+      // colour-change waits) read early.
+      const p = parseParams(code);
+      const dwell = p.S !== undefined ? p.S : (p.P || 0) / 1000;
+      if (dwell > 0) timeSec += dwell;
+      continue;
+    }
+    if (/^M82\b/.test(code)) { absoluteE = true; continue; }
+    if (/^M83\b/.test(code)) { absoluteE = false; continue; }
+    // G90/G91 set XYZ positioning and (Klipper/Marlin) the E mode too;
+    // a later M82/M83 overrides the E part.
+    if (/^G90\b/.test(code)) { absoluteXYZ = true; absoluteE = true; continue; }
+    if (/^G91\b/.test(code)) { absoluteXYZ = false; absoluteE = false; continue; }
+    if (/^G92\b/.test(code)) {
       const p = parseParams(code);
       if (p.E !== undefined) toolState(currentTool).ePos = p.E;
       if (p.X !== undefined) pos.x = p.X;
@@ -140,16 +222,25 @@ export function parseGcode(text) {
     if (/^M10[49]\b/.test(code)) {
       const p = parseParams(code);
       const t = p.T !== undefined ? Math.round(p.T) : currentTool;
-      if (p.S !== undefined && p.S > 0) toolState(t).tempC = p.S;
+      // Keep the hottest setpoint seen: multi-tool slicers drop inactive
+      // heads to a standby temp (e.g. M104 S160 T1 after S215), and taking
+      // the last value would make a compatible spare look 55 °C off.
+      // M109 may wait with R instead of S ("M109 R215 T1"); S wins
+      // when both are present.
+      const setpoint = p.S !== undefined ? p.S : p.R;
+      if (setpoint !== undefined && setpoint > 0) {
+        const s = toolState(t);
+        s.tempC = Math.max(s.tempC ?? 0, setpoint);
+      }
       continue;
     }
     if (MOVE_RE.test(code)) {
       moves++;
       const p = parseParams(code);
       if (p.F !== undefined && p.F > 0) feedMmMin = p.F;
-      const nx = p.X !== undefined ? p.X : pos.x;
-      const ny = p.Y !== undefined ? p.Y : pos.y;
-      const nz = p.Z !== undefined ? p.Z : pos.z;
+      const nx = p.X !== undefined ? (absoluteXYZ ? p.X : pos.x + p.X) : pos.x;
+      const ny = p.Y !== undefined ? (absoluteXYZ ? p.Y : pos.y + p.Y) : pos.y;
+      const nz = p.Z !== undefined ? (absoluteXYZ ? p.Z : pos.z + p.Z) : pos.z;
       const dist = Math.hypot(nx - pos.x, ny - pos.y, nz - pos.z);
       if (dist > 0) timeSec += (dist / feedMmMin) * 60;
       pos = { x: nx, y: ny, z: nz };
@@ -157,28 +248,77 @@ export function parseGcode(text) {
         const s = toolState(currentTool);
         const delta = absoluteE ? p.E - s.ePos : p.E;
         if (absoluteE) s.ePos = p.E;
+        // E-only moves (retract/deretract/prime) take real time at the
+        // feedrate; with XYZ distance 0 they used to add none, so the
+        // pause clock drifted early on retract-heavy files.
+        if (dist === 0 && delta !== 0) timeSec += (Math.abs(delta) / feedMmMin) * 60;
+        notePreLayerExtrusion(i, delta);
         s.netMm += delta;
-        if (inPrimeTower && delta > 0) primeTowerMm += delta;
+        if (inPrimeTower && delta > 0) {
+          primeTowerMm += delta;
+          primeTowerMmByTool[currentTool] = (primeTowerMmByTool[currentTool] || 0) + delta;
+        }
       }
       continue;
     }
     if (/^G[23]\b/.test(code)) {
-      // arcs: approximate time from E/feed only
+      // Arcs (arc-welder output is mostly G2/G3): extrusion counts
+      // like a move, and position/time must advance too — leaving
+      // pos stale charged the *next* straight move for the arc's
+      // displacement and the arc itself no time at all, so pause
+      // times drifted on arc-heavy files and layer Z snapshots
+      // missed helical-arc height.
       const p = parseParams(code);
       if (p.F !== undefined && p.F > 0) feedMmMin = p.F;
+      const nx = p.X !== undefined ? (absoluteXYZ ? p.X : pos.x + p.X) : pos.x;
+      const ny = p.Y !== undefined ? (absoluteXYZ ? p.Y : pos.y + p.Y) : pos.y;
+      const nz = p.Z !== undefined ? (absoluteXYZ ? p.Z : pos.z + p.Z) : pos.z;
+      const chord = Math.hypot(nx - pos.x, ny - pos.y);
+      let arcLen = chord;
+      if (p.I !== undefined || p.J !== undefined) {
+        // I/J are centre offsets from the start point (always
+        // relative). Sweep direction: G2 clockwise, G3 counter-.
+        const cx = pos.x + (p.I || 0), cy = pos.y + (p.J || 0);
+        const r = Math.hypot(p.I || 0, p.J || 0);
+        if (r > 0) {
+          const a0 = Math.atan2(pos.y - cy, pos.x - cx);
+          const a1 = Math.atan2(ny - cy, nx - cx);
+          let sweep = /^G2\b/.test(code) ? a0 - a1 : a1 - a0;
+          sweep = ((sweep % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+          if (sweep === 0) sweep = 2 * Math.PI; // full circle
+          arcLen = r * sweep;
+        }
+      } else if (p.R !== undefined && chord > 0 && Math.abs(p.R) >= chord / 2) {
+        let angle = 2 * Math.asin(chord / (2 * Math.abs(p.R)));
+        if (p.R < 0) angle = 2 * Math.PI - angle; // major arc
+        arcLen = Math.abs(p.R) * angle;
+      }
+      const dist = Math.hypot(arcLen, nz - pos.z);
+      if (dist > 0) timeSec += (dist / feedMmMin) * 60;
+      pos = { x: nx, y: ny, z: nz };
       if (p.E !== undefined) {
         const s = toolState(currentTool);
         const delta = absoluteE ? p.E - s.ePos : p.E;
         if (absoluteE) s.ePos = p.E;
+        if (dist === 0 && delta !== 0) timeSec += (Math.abs(delta) / feedMmMin) * 60;
+        notePreLayerExtrusion(i, delta);
         s.netMm += delta;
+        if (inPrimeTower && delta > 0) {
+          primeTowerMm += delta;
+          primeTowerMmByTool[currentTool] = (primeTowerMmByTool[currentTool] || 0) + delta;
+        }
       }
     }
   }
-  if (layerIndex >= 0) snapshotLayer(lines.length - 1);
-  if (layers.length === 0) {
-    layerIndex = 0;
-    snapshotLayer(0);
+  if (layerIndex === 0) {
+    // No layer markers at all: treat the whole file as one layer so a
+    // runout still pauses at the top instead of never. (A pre-layer
+    // extrusion point, when present, already anchors layer 1 at the
+    // first extrusion line.)
+    layerIndex = 1;
+    if (layers.length === 0) snapshotLayer(0);
   }
+  snapshotLayer(lines.length - 1, true);
 
   const toolList = [...tools.entries()]
     .sort((a, b) => a[0] - b[0])
@@ -193,9 +333,10 @@ export function parseGcode(text) {
     lines: lines.length,
     moves,
     toolchanges,
-    layerCount: layerIndex + 1,
+    layerCount: layerIndex,
     timeSec,
     primeTowerMm,
+    primeTowerMmByTool,
     tools: toolList,
     layers,
     metadata,
@@ -213,22 +354,46 @@ export function consumptionCurve(parsed, tool, material = "PLA") {
 }
 
 /**
- * First layer at which cumulative consumption reaches `capacityGrams`
- * (i.e. the spool runs dry during that layer), or null if it never does.
- * Interpolates inside the layer for a fractional estimate.
+ * Pause point for a spool with `capacityGrams` on it.
+ *
+ * Curve points are cumulative consumption at the *start* of each layer
+ * (plus a final end-of-print point). Capacity is exhausted during the
+ * first layer whose end-of-layer consumption exceeds it — that is the
+ * layer before the first curve point above capacity. (Exact equality at
+ * a boundary means that layer just completes: the pause belongs before
+ * the next layer, and capacity exactly covering the job needs no pause.)
+ * The pause must
+ * happen *before* that layer starts (pausing after it would starve its
+ * tail), so this returns that layer's start line/time, plus the
+ * interpolated moment inside the layer when the spool would have run
+ * dry (`runoutTimeSec`, `fraction`). Null if capacity covers the job.
  */
 export function runoutPoint(curve, capacityGrams) {
-  if (capacityGrams <= 0) return curve.length ? { layer: curve[0].layer, fraction: 0, timeSec: curve[0].timeSec, line: curve[0].line } : null;
+  if (!curve.length) return null;
+  // !(x > 0), not x <= 0: a NaN capacity (bad input upstream) must
+  // pause at the top, not silently read as "covers the whole job".
+  if (!(capacityGrams > 0)) {
+    const first = curve[0];
+    return { layer: first.layer, fraction: 0, timeSec: first.timeSec, runoutTimeSec: first.timeSec, line: first.line, startGrams: first.grams };
+  }
   for (let i = 0; i < curve.length; i++) {
-    if (curve[i].grams >= capacityGrams) {
-      const prev = i > 0 ? curve[i - 1] : { grams: 0, layer: curve[i].layer, timeSec: 0 };
-      const span = curve[i].grams - prev.grams;
-      const fraction = span > 0 ? (capacityGrams - prev.grams) / span : 0;
+    if (curve[i].grams > capacityGrams) {
+      if (i === 0) {
+        // Already at/over capacity before layer 1 (e.g. start purge):
+        // the earliest possible pause is the top of the file.
+        return { layer: curve[0].layer, fraction: 0, timeSec: curve[0].timeSec, runoutTimeSec: curve[0].timeSec, line: curve[0].line, startGrams: curve[0].grams };
+      }
+      const start = curve[i - 1]; // start of the layer that runs dry
+      const end = curve[i];       // start of next layer / end of print
+      const span = end.grams - start.grams;
+      const fraction = span > 0 ? Math.min(1, Math.max(0, (capacityGrams - start.grams) / span)) : 0;
       return {
-        layer: curve[i].layer,
+        layer: start.layer,
         fraction,
-        timeSec: prev.timeSec + fraction * (curve[i].timeSec - prev.timeSec),
-        line: curve[i].line,
+        timeSec: start.timeSec,
+        runoutTimeSec: start.timeSec + fraction * (end.timeSec - start.timeSec),
+        line: start.line,
+        startGrams: start.grams,
       };
     }
   }
@@ -238,14 +403,26 @@ export function runoutPoint(curve, capacityGrams) {
 /** Can `spare` take over from the spool loaded on `head`? */
 export function compatibility(spare, head, { strictColor = false, maxTempDeltaC = 20 } = {}) {
   const reasons = [];
-  const a = MATERIALS[spare.material] || MATERIALS.PLA;
-  const b = MATERIALS[head.material] || MATERIALS.PLA;
-  if (a.family !== b.family) reasons.push(`material ${spare.material} ≠ ${head.material}`);
-  if (spare.tempC != null && head.tempC != null && Math.abs(spare.tempC - head.tempC) > maxTempDeltaC) {
+  const a = MATERIALS[spare.material];
+  const b = MATERIALS[head.material];
+  if (!a || !b) {
+    reasons.push(`unknown material ${!a ? spare.material : head.material}`);
+  } else if (a.family !== b.family) {
+    reasons.push(`material ${spare.material} ≠ ${head.material}`);
+  }
+  // A cleared Temp field arrives as 0/null/NaN = "unknown", never a
+  // real 0 °C nozzle: treating it as real rejected every spare.
+  const knownTemp = (t) => (Number.isFinite(t) && t > 0 ? t : null);
+  const spareTemp = knownTemp(spare.tempC);
+  const headTemp = knownTemp(head.tempC);
+  if (spareTemp != null && headTemp != null && Math.abs(spareTemp - headTemp) > maxTempDeltaC) {
     reasons.push(`nozzle temp ${spare.tempC}°C vs ${head.tempC}°C`);
   }
-  if (strictColor && spare.color && head.color && spare.color.toLowerCase() !== head.color.toLowerCase()) {
-    reasons.push(`colour ${spare.color} ≠ ${head.color}`);
+  if (strictColor) {
+    if (!spare.color || !head.color) reasons.push("colour unknown (strict colour mode)");
+    else if (spare.color.trim().toLowerCase() !== head.color.trim().toLowerCase()) {
+      reasons.push(`colour ${spare.color} ≠ ${head.color}`);
+    }
   }
   return { ok: reasons.length === 0, reasons };
 }
@@ -263,34 +440,35 @@ export function compatibility(spare, head, { strictColor = false, maxTempDeltaC 
  */
 export function planRelay(heads, spares, options = {}) {
   const { strictColor = false } = options;
-  const deficits = heads.map((h) => Math.max(0, h.needGrams - h.remainingGrams));
-  const usable = spares.filter((s) => s.grams > 0).slice(0, 10);
+  // Non-finite grams must not poison the plan: NaN remaining made the
+  // deficit NaN (no pause planned, feasible=false, no warning), and an
+  // Infinity spare (typing 1e999 in the grams field) produced Infinity
+  // waste/leftover in the UI. NaN reads as 0 (an unknown remaining is
+  // an empty spool — fail-safe, pause at the top); Infinity clamps.
+  const grams = (v) => (Number.isNaN(v) ? 0 : Math.min(1e6, Math.max(0, v || 0)));
+  const needs = heads.map((h) => grams(h.needGrams));
+  const remainings = heads.map((h) => grams(h.remainingGrams));
+  const deficits = heads.map((h, i) => Math.max(0, needs[i] - remainings[i]));
+  const positive = spares
+    .filter((s) => s.grams > 0)
+    .map((s) => (Number.isFinite(s.grams) ? s : { ...s, grams: grams(s.grams) }));
+  // Exhaustive search is capped so a long spare list cannot hang the
+  // browser; anything past the cap is reported, never silently dropped.
+  const usable = positive.slice(0, 10);
+  const ignoredSpares = positive.slice(10);
 
-  // candidate spares per head (compatible only)
+  // candidate spares per head (compatible only), as indices into `usable`
   const candidates = heads.map((h, i) =>
     deficits[i] > 0
       ? usable.filter((s) => compatibility(s, h, options).ok)
       : []
   );
+  const candidateIdx = heads.map((h, i) =>
+    deficits[i] > 0
+      ? usable.map((s, j) => j).filter((j) => compatibility(usable[j], h, options).ok)
+      : []
+  );
 
-  let best = null;
-  const assignment = heads.map(() => []); // headIdx -> [spare,...] in order
-  const used = new Set();
-
-  const score = () => {
-    let uncovered = 0, pauses = 0, waste = 0, colourMismatch = 0;
-    heads.forEach((h, i) => {
-      if (deficits[i] <= 0) return;
-      const supplied = assignment[i].reduce((sum, s) => sum + s.grams, 0);
-      uncovered += Math.max(0, deficits[i] - supplied);
-      pauses += assignment[i].length;
-      waste += Math.max(0, supplied - deficits[i]);
-      colourMismatch += assignment[i].filter(
-        (s) => s.color && h.color && s.color.toLowerCase() !== h.color.toLowerCase()
-      ).length;
-    });
-    return [uncovered, pauses, colourMismatch, waste];
-  };
   const better = (a, b) => {
     for (let i = 0; i < a.length; i++) {
       if (Math.abs(a[i] - b[i]) > 1e-9) return a[i] < b[i];
@@ -298,74 +476,146 @@ export function planRelay(heads, spares, options = {}) {
     return false;
   };
 
-  // Depth-first over heads; for each head try every subset (in spare order)
-  // of its compatible, still-unused spares that is not obviously wasteful:
-  // stop extending a subset once the deficit is covered.
-  const dfsHead = (headIdx) => {
-    if (headIdx === heads.length) {
-      const s = score();
-      if (!best || better(s, best.score)) {
-        best = { score: s, assignment: assignment.map((a) => [...a]) };
+  // Exact search, memoised on (headIdx, usedSpareMask). The naive
+  // head-by-head subset walk revisits the same suffix problem for every
+  // way of reaching it: 4 deficit heads + 10 small compatible spares
+  // took ~5.6 s (a frozen tab on every keystroke in the UI). With the
+  // mask memo there are at most heads × 2^10 states, same optimum and
+  // same first-found tie-breaking (subsets are still tried in spare
+  // order, and a subset stops growing once the deficit is covered —
+  // more spares then only add pauses and waste).
+
+  // Simulate loading `spares` (in order) on one head. A relay pause
+  // lands BEFORE the layer in which the running spool empties, so the
+  // grams still on that spool at the layer start are stranded — they
+  // are swapped out, not printed. Crediting the full remaining+spare
+  // sum therefore overstates coverage: a spare of exactly the deficit
+  // ran dry stranded-grams before the end while the plan said
+  // feasible, and two spares whose pauses fell on the same line were
+  // both credited although the first is replaced before printing a
+  // single gram. The running spool empties at cumulative
+  // startGrams + its grams; a same-line successor simply overwrites
+  // that, and its pause replaces the earlier one (only the last spare
+  // of a same-line cluster is ever loaded).
+  const simulate = (headIdx, spares) => {
+    const h = heads[headIdx];
+    let emptyAt = remainings[headIdx];
+    const events = [];
+    const loaded = [];
+    for (const spare of spares) {
+      const at = runoutPoint(h.curve, emptyAt);
+      if (!at) break; // already covered; spare never loaded
+      const event = {
+        tool: h.tool,
+        spareId: spare.id,
+        spareLabel: spare.label,
+        layer: at.layer,
+        timeSec: at.timeSec,
+        line: at.line,
+        atGrams: at.startGrams,
+      };
+      if (events.length && events[events.length - 1].line === at.line) {
+        events[events.length - 1] = event;
+        loaded[loaded.length - 1] = spare;
+      } else {
+        events.push(event);
+        loaded.push(spare);
       }
-      return;
+      emptyAt = at.startGrams + spare.grams;
     }
-    if (deficits[headIdx] <= 0) { dfsHead(headIdx + 1); return; }
-    const pool = candidates[headIdx].filter((s) => !used.has(s.id));
-    const chosen = [];
-    const dfsSubset = (start, supplied) => {
-      assignment[headIdx] = [...chosen];
-      dfsHead(headIdx + 1);
-      if (supplied >= deficits[headIdx]) return; // covered; more only adds waste
-      for (let i = start; i < pool.length; i++) {
-        const s = pool[i];
-        if (used.has(s.id)) continue;
-        used.add(s.id);
-        chosen.push(s);
-        dfsSubset(i + 1, supplied + s.grams);
-        chosen.pop();
-        used.delete(s.id);
-      }
+    return {
+      events,
+      loaded,
+      emptyAt,
+      uncovered: Math.max(0, needs[headIdx] - emptyAt),
+      waste: Math.max(0, emptyAt - needs[headIdx]),
     };
-    dfsSubset(0, 0);
-    assignment[headIdx] = [];
   };
-  dfsHead(0);
+
+  const simCache = new Map();
+  const simulateMask = (headIdx, mask) => {
+    const key = headIdx * 1024 + mask;
+    if (!simCache.has(key)) {
+      simCache.set(key, simulate(headIdx,
+        usable.filter((_, j) => mask & (1 << j))));
+    }
+    return simCache.get(key);
+  };
+  const memo = new Map();
+  const solve = (headIdx, usedMask) => {
+    if (headIdx === heads.length) return { score: [0, 0, 0, 0], assignment: [] };
+    const key = headIdx * 1024 + usedMask; // usable.length <= 10
+    const hit = memo.get(key);
+    if (hit) return hit;
+    let result;
+    if (deficits[headIdx] <= 0) {
+      const sub = solve(headIdx + 1, usedMask);
+      result = { score: sub.score, assignment: [[], ...sub.assignment] };
+    } else {
+      const h = heads[headIdx];
+      const pool = candidateIdx[headIdx].filter((j) => !(usedMask & (1 << j)));
+      const chosen = [];
+      let chosenMask = 0;
+      let bestLocal = null;
+      const visit = (start) => {
+        const sub = solve(headIdx + 1, usedMask | chosenMask);
+        const sim = simulateMask(headIdx, chosenMask);
+        const colourMismatch = sim.loaded.filter((s) => {
+          // Trim like compatibility() does: a spare colour typed with
+          // stray spaces (" Orange ") is the same colour, and counting
+          // it as a mismatch made the planner pick a wrong-colour
+          // spare over the exact match to save a little waste.
+          const spareColour = (s.color || "").trim().toLowerCase();
+          const headColour = (h.color || "").trim().toLowerCase();
+          return spareColour && headColour && spareColour !== headColour;
+        }).length;
+        const total = [
+          sim.uncovered + sub.score[0],
+          sim.events.length + sub.score[1],
+          colourMismatch + sub.score[2],
+          sim.waste + sub.score[3],
+        ];
+        if (!bestLocal || better(total, bestLocal.score)) {
+          bestLocal = {
+            score: total,
+            assignment: [chosen.map((j) => usable[j]), ...sub.assignment],
+          };
+        }
+        if (sim.uncovered <= 0) return; // covered; more only adds waste
+        for (let i = start; i < pool.length; i++) {
+          chosen.push(pool[i]);
+          chosenMask |= 1 << pool[i];
+          visit(i + 1);
+          chosen.pop();
+          chosenMask &= ~(1 << pool[i]);
+        }
+      };
+      visit(0);
+      result = bestLocal;
+    }
+    memo.set(key, result);
+    return result;
+  };
+  const best = solve(0, 0);
 
   // Turn the winning assignment into concrete pause events. Each relay swap
   // happens when the running capacity (loaded spool + spares loaded so far)
   // is exhausted; the pause is scheduled at that layer boundary.
   const pauses = [];
   const headPlans = heads.map((h, i) => {
-    const assigned = best.assignment[i];
-    let capacity = h.remainingGrams;
-    const events = [];
-    for (const spare of assigned) {
-      const at = runoutPoint(h.curve, capacity);
-      const event = {
-        tool: h.tool,
-        spareId: spare.id,
-        spareLabel: spare.label,
-        layer: at ? at.layer : null,
-        timeSec: at ? at.timeSec : null,
-        line: at ? at.line : null,
-        atGrams: capacity,
-      };
-      events.push(event);
-      pauses.push(event);
-      capacity += spare.grams;
-    }
-    const supplied = assigned.reduce((sum, s) => sum + s.grams, 0);
+    const sim = simulate(i, best.assignment[i]);
+    pauses.push(...sim.events);
     return {
       tool: h.tool,
-      needGrams: h.needGrams,
-      remainingGrams: h.remainingGrams,
+      needGrams: needs[i],
+      remainingGrams: remainings[i],
       deficitGrams: deficits[i],
-      assignedSpares: assigned,
-      suppliedGrams: supplied,
-      uncoveredGrams: Math.max(0, deficits[i] - supplied),
-      leftoverGrams: Math.max(0, h.remainingGrams + supplied - h.needGrams),
-      firstRunout: deficits[i] > 0 ? runoutPoint(h.curve, h.remainingGrams) : null,
-      events,
+      assignedSpares: sim.loaded,
+      suppliedGrams: Math.max(0, sim.emptyAt - remainings[i]),
+      uncoveredGrams: sim.uncovered,
+      leftoverGrams: sim.waste,
+      firstRunout: deficits[i] > 0 ? runoutPoint(h.curve, remainings[i]) : null,
+      events: sim.events,
     };
   });
 
@@ -377,6 +627,9 @@ export function planRelay(heads, spares, options = {}) {
         `T${hp.tool} still runs out: ${hp.uncoveredGrams.toFixed(1)} g short after all compatible spares.`
       );
     }
+  }
+  for (const s of ignoredSpares) {
+    warnings.push(`Spare "${s.label}" was not considered: only the first 10 spares are searched. Move it up the list to include it.`);
   }
   const incompatible = usable.filter(
     (s) => deficits.some((d) => d > 0) && !candidates.some((c) => c.includes(s))
@@ -403,34 +656,49 @@ export function planRelay(heads, spares, options = {}) {
  */
 export function insertPauses(text, pauses, { command = "PAUSE" } = {}) {
   const lines = text.split(/\r?\n/);
+  // Only known pause commands may be written into exported G-code, and
+  // spool labels are flattened so a label can never inject extra lines
+  // or comment-out the M117 prompt.
+  const safeCommand = ["PAUSE", "M600", "M25"].includes(command) ? command : "PAUSE";
+  const cleanLabel = (label) => String(label ?? "spare spool").replace(/[\r\n;]+/g, " ").replace(/\s+/g, " ").trim() || "spare spool";
   const byLine = new Map();
   for (const p of pauses) {
-    if (p.line == null) continue;
+    // tool/layer are interpolated into the exported G-code, so they
+    // must be plain integers: a string like "1\nM104 S300" would
+    // otherwise inject arbitrary commands (labels/command are
+    // already flattened/whitelisted above). A fractional or string
+    // line would silently never match and drop the pause.
+    if (!Number.isInteger(p.tool) || p.tool < 0) continue;
+    if (!Number.isInteger(p.layer) || p.layer < 1) continue;
+    // line == lines.length is a pause at EOF (append); beyond that is bogus.
+    if (!Number.isInteger(p.line) || p.line < 0 || p.line > lines.length) continue;
     if (!byLine.has(p.line)) byLine.set(p.line, []);
     byLine.get(p.line).push(p);
   }
   const out = [];
-  for (let i = 0; i < lines.length; i++) {
+  for (let i = 0; i <= lines.length; i++) {
     if (byLine.has(i)) {
       for (const p of byLine.get(i)) {
+        const label = cleanLabel(p.spareLabel);
         out.push(
-          `; --- U1 SpoolRelay: T${p.tool} spool relay at layer ${p.layer} ---`,
-          `; Load spare spool "${p.spareLabel}" on toolhead T${p.tool}, then resume.`,
-          `M117 Relay T${p.tool}: load ${p.spareLabel}`.slice(0, 60),
-          command,
+          `; --- U1 SpoolRelay: T${p.tool} spool relay before layer ${p.layer} ---`,
+          `; Load spare spool "${label}" on toolhead T${p.tool}, then resume.`,
+          `M117 Relay T${p.tool}: load ${label}`.slice(0, 60),
+          safeCommand,
           `; --- end SpoolRelay pause ---`
         );
       }
     }
-    out.push(lines[i]);
+    if (i < lines.length) out.push(lines[i]);
   }
   return out.join("\n");
 }
 
 export function formatDuration(sec) {
-  if (!isFinite(sec) || sec == null) return "—";
-  const h = Math.floor(sec / 3600);
-  const m = Math.round((sec % 3600) / 60);
+  if (!isFinite(sec) || sec == null || sec < 0) return "—";
+  const totalMin = Math.round(sec / 60);
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
   if (h === 0) return `${m} min`;
   return `${h} h ${String(m).padStart(2, "0")} min`;
 }

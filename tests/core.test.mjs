@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   parseGcode, consumptionCurve, runoutPoint, planRelay, insertPauses,
-  mmToGrams, compatibility,
+  mmToGrams, compatibility, formatDuration,
 } from "../assets/core.js";
 
 const sample4 = readFileSync(new URL("../samples/sample-4color-dragon-egg.gcode", import.meta.url), "utf8");
@@ -22,6 +22,7 @@ test("parses the 4-colour demo: layers, tools, totals match slicer trailer", () 
 test("2-colour demo uses only T0/T1", () => {
   const p = parseGcode(sample2);
   assert.equal(p.layerCount, 48);
+  assert.deepEqual(p.tools.map((t) => t.tool), [0, 1]);
   assert.ok(mmToGrams(p.tools[0].filamentMm) > 40);
   assert.ok(mmToGrams(p.tools[1].filamentMm) > 12);
 });
@@ -128,4 +129,372 @@ test("end-to-end on demo file: default spools produce a feasible 2-pause plan", 
   assert.equal(plan.feasible, true);
   assert.equal(plan.totalPauses, 2);
   for (const pause of plan.pauses) assert.ok(pause.layer > 0 && pause.layer < 140);
+});
+
+test("pause lands before the layer that runs dry, not after it", () => {
+  const p = parseGcode(sample4);
+  const at = runoutPoint(consumptionCurve(p, 1, "PLA"), 38);
+  // T1 (38 g loaded) is exhausted during layer 82 (1-based); the pause
+  // must be inserted before layer 82 starts, at its marker line.
+  assert.equal(at.layer, 82);
+  const lines = sample4.split("\n");
+  assert.equal(lines[at.line], ";LAYER_CHANGE");
+  const out = insertPauses(sample4, [{ tool: 1, spareLabel: "Orange leftover", layer: at.layer, line: at.line }]);
+  const outLines = out.split("\n");
+  const pauseIdx = outLines.indexOf("PAUSE");
+  assert.equal(outLines[pauseIdx + 2], ";LAYER_CHANGE");
+  const at3 = runoutPoint(consumptionCurve(p, 3, "PLA"), 14);
+  assert.equal(at3.layer, 127);
+});
+
+test("runoutPoint: capacity ending exactly at a layer boundary pauses before the next layer", () => {
+  // Start-of-layer curve: L1=0 g, L2=10, L3=20, L4=30, end-of-print=40.
+  const curve = [1, 2, 3, 4].map((layer, i) => ({
+    layer, line: i * 10, timeSec: i * 60, grams: i * 10,
+  })).concat([{ layer: 4, line: 40, timeSec: 240, grams: 40 }]);
+  const at = runoutPoint(curve, 20); // L2 completes exactly; L3 would starve
+  assert.equal(at.layer, 3);
+  assert.equal(at.fraction, 0);
+  assert.equal(at.line, 20);
+  assert.equal(runoutPoint(curve, 40), null); // exactly covers the job
+  assert.equal(runoutPoint(curve, 25).layer, 3); // mid-layer case unchanged
+});
+
+test("BEFORE_LAYER_CHANGE counts once, with or without LAYER_CHANGE", () => {
+  const prusa = ["M83", ";BEFORE_LAYER_CHANGE", "G1 E1", ";AFTER_LAYER_CHANGE",
+    ";BEFORE_LAYER_CHANGE", "G1 E1", ";AFTER_LAYER_CHANGE"].join("\n");
+  assert.equal(parseGcode(prusa).layerCount, 2);
+  const both = ["M83", ";BEFORE_LAYER_CHANGE", ";LAYER_CHANGE", "G1 E1",
+    ";BEFORE_LAYER_CHANGE", ";LAYER_CHANGE", "G1 E1"].join("\n");
+  assert.equal(parseGcode(both).layerCount, 2);
+});
+
+test("E formats and G91 relative mode parse correctly", () => {
+  const g = ["G91", ";LAYER_CHANGE", "G1 X10 E.5", "G1 X10 E+0.5", "G1 X10 E5."].join("\n");
+  assert.equal(parseGcode(g).tools[0].filamentMm, 6);
+});
+
+test("strict colour and unknown materials are not silently compatible", () => {
+  const head = { material: "PLA", color: "Orange", tempC: 210 };
+  assert.equal(compatibility({ material: "PLA", color: "", tempC: 210 }, head, { strictColor: true }).ok, false);
+  assert.equal(compatibility({ material: "UNOBTANIUM", color: "Orange", tempC: 210 }, head).ok, false);
+});
+
+test("spares past the search cap are reported, not silently dropped", () => {
+  const spares = Array.from({ length: 10 }, (_, i) => (
+    { id: "s" + i, label: "tiny" + i, grams: 1, material: "PLA", color: "Orange", tempC: 210 }));
+  spares.push({ id: "big", label: "big11th", grams: 200, material: "PLA", color: "Orange", tempC: 210 });
+  const plan = planRelay([head(1, 100, 0)], spares);
+  assert.ok(plan.warnings.some((w) => w.includes("big11th") && w.includes("not considered")));
+});
+
+test("insertPauses cannot be made to inject extra G-code lines", () => {
+  const out = insertPauses("G1 X1", [
+    { tool: 1, spareLabel: "x;evil\nM104 S300", layer: 1, line: 0 },
+  ], { command: "PAUSE\nM104 S300" });
+  assert.ok(!out.split("\n").some((l) => l.trim() === "M104 S300"));
+  assert.ok(out.split("\n").includes("PAUSE"));
+});
+
+test("formatDuration carries rounded minutes into hours", () => {
+  assert.equal(formatDuration(3570), "1 h 00 min");
+  assert.equal(formatDuration(7199), "2 h 00 min");
+  assert.equal(formatDuration(1500), "25 min");
+});
+
+test("command spelling variants parse: G01, glued params, N-line checksums", () => {
+  // Zero-padded, glued, and host-numbered spellings used to parse as
+  // nothing, silently undercounting extrusion (wrong runout layer).
+  const g = [
+    "M104S210T1",
+    "M83",
+    ";LAYER_CHANGE",
+    "T1",
+    "G01 X10 Y10 E5 F1800",
+    "G1X20Y10E5F1800",
+    "N42 G1 X30 Y10 E5 F1800 *17",
+    "G10", // firmware retract must not be read as a G1 move
+    "G11",
+  ].join("\n");
+  const parsed = parseGcode(g);
+  const t1 = parsed.tools.find((t) => t.tool === 1);
+  assert.equal(t1.filamentMm, 15);
+  assert.equal(t1.tempC, 210);
+  // Glued G92 reset in absolute-E mode.
+  const abs = parseGcode(
+    ["M82", ";LAYER_CHANGE", "G1 X10 E10", "G92E0", "G1 X20 E4"].join("\n")
+  );
+  assert.equal(abs.tools[0].filamentMm, 14);
+});
+
+test("planner stays fast when every head is short and spares are tiny", () => {
+  // Regression: the unmemoised subset search took ~5.6 s here, freezing
+  // the UI on every keystroke. Each head's layers consume 10 g, so a
+  // 1 g spare empties inside the first layer it is loaded for and the
+  // next relay would pause on the same line: only one 1 g spare per
+  // head can actually be loaded, leaving 4000 - 4 g uncovered.
+  const heads = [0, 1, 2, 3].map((tool) => head(tool, 1000, 0));
+  const spares = Array.from({ length: 10 }, (_, i) => (
+    { id: "s" + i, label: "sp" + i, grams: 1, material: "PLA", color: "Orange", tempC: 210 }));
+  const t0 = Date.now();
+  const plan = planRelay(heads, spares);
+  assert.ok(Date.now() - t0 < 1000, "planner must not freeze the UI");
+  assert.equal(plan.totalPauses, 4);
+  assert.ok(Math.abs(plan.uncoveredGrams - 3996) < 1e-9);
+});
+
+test("standby temperature does not overwrite the printing temperature", () => {
+  // Multi-tool slicers park inactive heads at a standby temp; taking the
+  // last M104 would report 160 °C and reject a 215 °C spare as incompatible.
+  const g = ["M104 S215 T1", "M83", ";LAYER_CHANGE", "T1", "G1 X10 E5",
+    "M104 S160 T1"].join("\n");
+  assert.equal(parseGcode(g).tools.find((t) => t.tool === 1).tempC, 215);
+});
+
+test("insertPauses rejects non-integer tool/layer/line (no G-code injection)", () => {
+  // Labels/command were already sanitised, but tool/layer were
+  // interpolated raw: "1\nM104 S300" injected a heater command.
+  const g = "G1 X1\nG1 X2";
+  for (const bad of [
+    { tool: "1\nM104 S300", spareLabel: "x", layer: 1, line: 0 },
+    { tool: 1, spareLabel: "x", layer: "1\nM104 S300", line: 0 },
+    { tool: 1.5, spareLabel: "x", layer: 1, line: 0 },
+    { tool: 1, spareLabel: "x", layer: 1, line: 0.5 },
+    { tool: 1, spareLabel: "x", layer: 1, line: "0" },
+  ]) {
+    const out = insertPauses(g, [bad]);
+    assert.ok(!out.split("\n").some((l) => l.trim() === "M104 S300"), JSON.stringify(bad));
+    assert.equal(out, g, `invalid pause must be dropped: ${JSON.stringify(bad)}`);
+  }
+  // A valid pause still inserts.
+  assert.ok(insertPauses(g, [{ tool: 1, spareLabel: "x", layer: 1, line: 0 }]).includes("\nPAUSE\n"));
+});
+
+test("unknown spare temperature (cleared field) does not reject the spare", () => {
+  // Clearing Temp in the UI used to store 0, and 0 °C vs a 210 °C head
+  // failed compatibility, silently making the spare unusable.
+  const h = { material: "PLA", color: "Orange", tempC: 210 };
+  for (const tempC of [null, undefined, 0, NaN]) {
+    assert.equal(compatibility({ material: "PLA", color: "Orange", tempC }, h).ok, true, String(tempC));
+  }
+  // A real far-off temperature still rejects.
+  assert.equal(compatibility({ material: "PLA", color: "Orange", tempC: 260 }, h).ok, false);
+});
+
+test("M109 R<temp> (wait-for-temp form) sets the head temperature", () => {
+  // Some slicers/firmware wait with R instead of S (M109 R215 T1);
+  // reading only S left tempC null, so the UI fell back to demo
+  // defaults and could judge spare compatibility against a wrong temp.
+  const g = ["M109 R215 T1", "M83", ";LAYER_CHANGE", "T1", "G1 X10 E5"].join("\n");
+  assert.equal(parseGcode(g).tools.find((t) => t.tool === 1).tempC, 215);
+  // S still wins when both are present, standby still does not lower it.
+  const both = ["M109 S220 R215 T1", "M104 S160 T1", "M83", ";LAYER_CHANGE", "T1", "G1 E5"].join("\n");
+  assert.equal(parseGcode(both).tools.find((t) => t.tool === 1).tempC, 220);
+});
+
+test("Orca layer-info comment does not double-count layers; FEATURE prime tower parses", () => {
+  // Real Orca/Bambu slices put "; layer num/total_layer_count: n/N"
+  // under each LAYER_CHANGE and mark segments "; FEATURE: ...".
+  // The loose /^LAYER[:\s]/ marker counted that info line as a second
+  // layer (3 layers reported as 6, runout layer numbers doubled),
+  // and TYPE:-only segment parsing reported 0 g of prime tower.
+  const g = [
+    "M83",
+    "; LAYER_CHANGE", "; Z:0.2", "; layer num/total_layer_count: 1/3",
+    "T0", "; FEATURE: Prime tower", "G1 X10 E10",
+    "; FEATURE: Outer wall", "G1 X20 E10",
+    "; LAYER_CHANGE", "; layer num/total_layer_count: 2/3", "G1 X30 E10",
+    "; LAYER_CHANGE", "; layer num/total_layer_count: 3/3", "G1 X40 E10",
+  ].join("\n");
+  const p = parseGcode(g);
+  assert.equal(p.layerCount, 3);
+  assert.equal(p.primeTowerMm, 10);
+  // Cura and Simplify3D layer spellings still count.
+  assert.equal(parseGcode(["M83", ";LAYER:0", "G1 E1", ";LAYER:1", "G1 E1"].join("\n")).layerCount, 2);
+  assert.equal(parseGcode(["M83", "; layer 1, Z = 0.200", "G1 E1", "; layer 2, Z = 0.400", "G1 E1"].join("\n")).layerCount, 2);
+});
+
+test("planner colour match ignores stray spaces in the spare colour", () => {
+  // compatibility() trims colours but the planner's mismatch scoring
+  // did not: " Orange " counted as a mismatch, so a wrong-colour
+  // spare with less waste beat the exact-colour match.
+  const plan = planRelay([head(0, 100, 50)], [
+    { id: "exact", label: "exact", grams: 60, material: "PLA", color: " Orange ", tempC: 210 },
+    { id: "wrong", label: "wrong", grams: 51, material: "PLA", color: "red", tempC: 210 },
+  ]);
+  assert.deepEqual(plan.headPlans[0].assignedSpares.map((s) => s.id), ["exact"]);
+});
+
+test("scientific-notation E parses; glued params stay unambiguous", () => {
+  // E1e-1 used to read as E1 overwritten by a phantom E-1 param.
+  const sci = ["M83", ";LAYER_CHANGE", "G1 X10 E1e-1", "G1 X20 E2.5"].join("\n");
+  assert.equal(parseGcode(sci).tools[0].filamentMm, 2.6);
+  // Glued spelling must not turn into exponents: G1X10Y10E5 is
+  // X10 Y10 E5, and G1X20E-0.8 is X20 with a glued retract.
+  const glued = ["M83", ";LAYER_CHANGE", "G1X10Y10E5", "G1X20E-0.8", "G1X30E0.8"].join("\n");
+  assert.equal(parseGcode(glued).tools[0].filamentMm, 5);
+});
+
+test("BEFORE_LAYER_CHANGE far above LAYER_CHANGE still counts once", () => {
+  // Custom toolchange G-code between the two markers used to exceed
+  // the 10-line lookahead and double-count the layer.
+  const g = ["M83", ";BEFORE_LAYER_CHANGE",
+    ...Array(12).fill("G1 X1 F9000"), "G1 E-0.8", "T1", "M104 S215 T1",
+    ";LAYER_CHANGE", "G1 X10 E5",
+    ";BEFORE_LAYER_CHANGE", ";LAYER_CHANGE", "G1 X10 E5"].join("\n");
+  assert.equal(parseGcode(g).layerCount, 2);
+  // BEFORE-only files (no LAYER_CHANGE anywhere) still count each.
+  const only = ["M83", ";BEFORE_LAYER_CHANGE", "G1 X10 E5",
+    ";BEFORE_LAYER_CHANGE", "G1 X10 E5"].join("\n");
+  assert.equal(parseGcode(only).layerCount, 2);
+});
+
+test("NaN capacity pauses at the top; negative duration is not formatted", () => {
+  const curve = [
+    { layer: 1, line: 0, timeSec: 0, grams: 0 },
+    { layer: 2, line: 5, timeSec: 60, grams: 100 },
+  ];
+  // NaN used to fall through every comparison and read as "capacity
+  // covers the whole job" (null = no pause ever).
+  assert.equal(runoutPoint(curve, NaN)?.layer, 1);
+  assert.equal(formatDuration(-300), "—");
+});
+
+test("pre-layer purge: pause lands before the purge, not after it", () => {
+  // Start G-code purge extrudes before the first LAYER_CHANGE, so the
+  // layer-1 snapshot already includes ~6 g. With 1 g loaded the pause
+  // used to be inserted at the marker line — after the purge starved.
+  const g = [
+    "M83", "M104 S210", "G1 X10 E2000 ; start purge",
+    ";LAYER_CHANGE", "G1 X20 E100",
+    ";LAYER_CHANGE", "G1 X30 E100",
+  ].join("\n");
+  const p = parseGcode(g);
+  assert.equal(p.layerCount, 2);
+  const curve = consumptionCurve(p, 0, "PLA");
+  const at = runoutPoint(curve, 1);
+  assert.equal(at.layer, 1);
+  assert.equal(at.line, 2); // the purge line itself, not the marker (3)
+  const out = insertPauses(g, [{ tool: 0, spareLabel: "spare", layer: at.layer, line: at.line }]);
+  assert.ok(out.indexOf("PAUSE") < out.indexOf("start purge"));
+  // Capacity covering the purge but not layer 1 still pauses at the
+  // layer-1 marker, and a marker-less file anchors at first extrusion.
+  assert.equal(runoutPoint(curve, 6.1).line, 3);
+  const noMarkers = parseGcode(["M83", "G1 X10 E2000", "G1 X20 E100"].join("\n"));
+  assert.equal(noMarkers.layerCount, 1);
+  assert.equal(runoutPoint(consumptionCurve(noMarkers, 0, "PLA"), 1).line, 1);
+});
+
+test("Bambu CHANGE_LAYER markers count layers (not one giant layer)", () => {
+  // Bambu Studio emits "; CHANGE_LAYER" + "; Z_HEIGHT:" instead of
+  // LAYER_CHANGE; unrecognised, the whole slice read as layer 1 and
+  // every runout paused at the top of the file.
+  const g = ["M83",
+    "; CHANGE_LAYER", "; Z_HEIGHT: 0.2", "G1 X10 Y10 E100",
+    "; CHANGE_LAYER", "; Z_HEIGHT: 0.4", "G1 X20 Y10 E100",
+    "; CHANGE_LAYER", "; Z_HEIGHT: 0.6", "G1 X30 Y10 E100"].join("\n");
+  const p = parseGcode(g);
+  assert.equal(p.layerCount, 3);
+  const at = runoutPoint(consumptionCurve(p, 0, "PLA"), mmToGrams(150));
+  assert.equal(at.layer, 2); // runs dry during layer 2, pause before it
+  assert.equal(at.line, 4); // the second CHANGE_LAYER line
+});
+
+test("arcs advance position, time, and layer Z (G2/G3)", () => {
+  // The arc block used to count extrusion only: pos stayed stale, so
+  // the next straight move was charged for the arc's displacement,
+  // the arc itself took no time, and helical-arc Z never reached
+  // the layer snapshot.
+  const g = ["M83", ";LAYER_CHANGE", "G1 X0 Y0 F6000",
+    "G2 X20 Y0 I10 J0 E3 F6000", // semicircle, centre (10,0), r=10
+    "G1 X20 Y0 F6000"].join("\n");
+  const p = parseGcode(g);
+  // Semicircle arc length 10π mm at 6000 mm/min ≈ 0.314 s; the
+  // final G1 is zero-distance once pos has advanced along the arc.
+  assert.ok(Math.abs(p.timeSec - (10 * Math.PI) / 100) < 0.01,
+    `timeSec ${p.timeSec}`);
+  assert.equal(p.tools[0].filamentMm, 3);
+  const helical = ["M83", ";LAYER_CHANGE",
+    "G2 X20 Y0 Z0.4 I10 J0 E3", ";LAYER_CHANGE", "G1 X20 Y0 E1"].join("\n");
+  assert.equal(parseGcode(helical).layers[1].z, 0.4);
+  // Full circle (endpoint == start) sweeps 2π, not 0.
+  const circle = ["M83", ";LAYER_CHANGE", "G1 X10 Y0 F6000",
+    "G3 X10 Y0 I-10 J0 E5 F6000"].join("\n");
+  // (plus 0.1 s for the initial 10 mm G1 at 6000 mm/min)
+  assert.ok(Math.abs(parseGcode(circle).timeSec - (0.1 + (2 * Math.PI * 10) / 100)) < 0.01);
+});
+
+test("E-only moves and G4 dwell count toward print time", () => {
+  // Retract/deretract (E-only, XYZ distance 0) and dwells used to add
+  // no time, so pause clocks drifted early on retract-heavy files.
+  const g = ["M83", ";LAYER_CHANGE", "G1 E-5 F600", "G1 E5 F600", "G4 S60", "G4 P30000"].join("\n");
+  // 5 mm at 600 mm/min = 0.5 s each way, + 60 s + 30 s dwell.
+  assert.ok(Math.abs(parseGcode(g).timeSec - 91) < 1e-9, parseGcode(g).timeSec);
+});
+
+test("planner survives NaN/Infinity grams without poisoning the plan", () => {
+  const curve = Array.from({ length: 101 }, (_, l) => ({
+    layer: l, line: l * 10, timeSec: l * 60, grams: l,
+  }));
+  const nanHead = planRelay(
+    [{ tool: 0, needGrams: 100, remainingGrams: NaN, material: "PLA", color: "Red", tempC: 210, curve }],
+    [{ id: "s", label: "S", grams: 200, material: "PLA", color: "Red", tempC: 210 }],
+  );
+  assert.equal(nanHead.headPlans[0].deficitGrams, 100); // NaN remaining = empty
+  assert.equal(nanHead.feasible, true);
+  assert.equal(nanHead.pauses.length, 1);
+  const infSpare = planRelay(
+    [{ tool: 0, needGrams: 100, remainingGrams: 0, material: "PLA", color: "Red", tempC: 210, curve }],
+    [{ id: "s", label: "Inf", grams: Infinity, material: "PLA", color: "Red", tempC: 210 }],
+  );
+  assert.ok(Number.isFinite(infSpare.wasteGrams));
+  assert.ok(Number.isFinite(infSpare.headPlans[0].leftoverGrams));
+});
+
+test("insertPauses appends a pause at EOF instead of dropping it", () => {
+  const out = insertPauses("a\nb", [{ tool: 0, layer: 1, line: 2, spareLabel: "x" }]);
+  assert.match(out, /b\n; --- U1 SpoolRelay/);
+  assert.match(out, /\nPAUSE\n/);
+});
+
+test("planner strands the old spool tail: exact-deficit spare is not enough", () => {
+  // 10 g/layer, 15 g loaded: the pause lands before layer 2 (10 g
+  // consumed), stranding 5 g on the old spool. An 85 g spare (exactly
+  // the nominal deficit) therefore covers only to 95 g of 100 g; the
+  // planner used to call this feasible.
+  const curve = Array.from({ length: 11 }, (_, l) => ({
+    layer: l + 1, line: l * 10, timeSec: l * 60, grams: l * 10,
+  }));
+  const heads = [{ tool: 0, needGrams: 100, remainingGrams: 15, material: "PLA", color: "Red", tempC: 210, curve }];
+  const exact = planRelay(heads, [
+    { id: "a", label: "exact85", grams: 85, material: "PLA", color: "Red", tempC: 210 },
+  ]);
+  assert.equal(exact.feasible, false);
+  assert.ok(Math.abs(exact.uncoveredGrams - 5) < 1e-9, exact.uncoveredGrams);
+  const enough = planRelay(heads, [
+    { id: "a", label: "ninety", grams: 90, material: "PLA", color: "Red", tempC: 210 },
+  ]);
+  assert.equal(enough.feasible, true);
+  assert.equal(enough.pauses[0].layer, 2);
+  assert.equal(enough.pauses[0].atGrams, 10); // consumed when the pause lands
+});
+
+test("two spares pausing on the same line: only the last is ever loaded", () => {
+  // Layer 1 alone consumes 100 g. Two 60 g spares both pause before
+  // layer 1, so the first is replaced before printing anything; the
+  // plan used to credit both (120 g, feasible) and export two pauses
+  // on the same line.
+  const curve = [
+    { layer: 1, line: 0, timeSec: 0, grams: 0 },
+    { layer: 2, line: 10, timeSec: 60, grams: 100 },
+    { layer: 3, line: 20, timeSec: 120, grams: 110 },
+  ];
+  const heads = [{ tool: 0, needGrams: 110, remainingGrams: 0, material: "PLA", color: "Red", tempC: 210, curve }];
+  const plan = planRelay(heads, [
+    { id: "a", label: "A60", grams: 60, material: "PLA", color: "Red", tempC: 210 },
+    { id: "b", label: "B60", grams: 60, material: "PLA", color: "Red", tempC: 210 },
+  ]);
+  assert.equal(plan.feasible, false);
+  assert.ok(Math.abs(plan.uncoveredGrams - 50) < 1e-9, plan.uncoveredGrams);
+  assert.equal(plan.totalPauses, 1);
 });

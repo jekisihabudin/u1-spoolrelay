@@ -24,7 +24,7 @@
     <p class="eyebrow">For the Snapmaker U1 · four toolheads, zero surprises</p>
     <h1>Never lose a 4-colour print<br>to an empty spool.</h1>
     <p class="lede">Your slicer tells you how much filament a job needs. It doesn't tell you that
-    <strong>T1 runs dry at layer 81</strong> while you're asleep. SpoolRelay reads your sliced G-code,
+    <strong>T1 runs dry during layer 82</strong> while you're asleep. SpoolRelay reads your sliced G-code,
     builds a consumption curve for every toolhead, plans which spare spool relays in on which head —
     and exports G-code with the pauses already inserted at clean layer boundaries.</p>
     <div class="hero-actions">
@@ -78,7 +78,7 @@
         <button class="btn" id="btn-export-sheet">⬇ Job sheet (.md)</button>
         <button class="btn" id="btn-copy">Copy summary</button>
       </div>
-      <p class="hint">Pauses are inserted <em>before</em> the layer where a spool runs dry — never mid-extrusion.
+      <p class="hint">Pauses are inserted <em>before</em> the layer in which a spool would run dry — never mid-extrusion, never after it.
       Always test on a short print first; SpoolRelay is a planning aid, not a substitute for watching the first relay.</p>
     </section>
   </div>
@@ -87,7 +87,7 @@
     <h2>How it works</h2>
     <div class="how-grid">
       <article><span>1</span><h3>Parse</h3><p>Net extrusion is tracked per toolhead (retractions cancel out), across absolute/relative E modes, G92 resets and prime-tower segments — then converted to grams with real material densities.</p></article>
-      <article><span>2</span><h3>Optimise</h3><p>Every compatible assignment of your spare spools to the four heads is searched. The winner minimises uncovered grams first, then pauses, then waste, then colour mismatches.</p></article>
+      <article><span>2</span><h3>Optimise</h3><p>Every compatible assignment of your spare spools to the four heads is searched. The winner minimises uncovered grams first, then pauses, then colour mismatches, then waste.</p></article>
       <article><span>3</span><h3>Relay</h3><p>Each swap is scheduled at the exact layer boundary where capacity runs out, and written into the exported G-code with an on-screen <code>M117</code> prompt naming the spool to load.</p></article>
     </div>
   </section>
@@ -98,7 +98,7 @@
       <li><strong>Why four heads change everything:</strong> on a single-nozzle AMS machine one spool feeds everything; on the U1 four spools drain in parallel at different rates, so “total filament” hides four independent runout risks.</li>
       <li><strong>Compatibility rules:</strong> same material family (PLA ≠ PETG), nozzle-temperature window within 20 °C, optional exact-colour requirement. Incompatible spares are reported, never silently assigned.</li>
       <li><strong>Verified logic:</strong> the parser/planner core is dependency-free and covered by unit tests (<code>npm test</code>) — including retraction accounting, absolute-E resets, runout interpolation and assignment optimality on known cases.</li>
-      <li><strong>Honest limits:</strong> built and tested without a physical U1, against Snapmaker Orca-style G-code and bundled demo files. Print-time estimates come from feedrates and ignore acceleration; gram figures are exact for the extrusion the slicer commanded.</li>
+      <li><strong>Honest limits:</strong> built and tested without a physical U1, against Snapmaker Orca-style G-code and bundled demo files (synthetic planner fixtures, not printable slices — validate on a small file you sliced yourself). Layer numbers are 1-based; relays pause before the layer that would run dry. Print-time estimates come from feedrates and ignore acceleration; gram figures are exact for the extrusion the slicer commanded.</li>
     </ul>
   </section>
 </main>
