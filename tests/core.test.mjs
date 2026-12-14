@@ -528,3 +528,23 @@ test("planner normalizes string spare grams instead of concatenating", () => {
   assert.ok(Math.abs(plan.uncoveredGrams - 10) < 1e-9, plan.uncoveredGrams);
   assert.equal(plan.headPlans[0].assignedSpares[0].grams, 40);
 });
+
+test("planner load order: small-first listing must not fake infeasibility", () => {
+  // Curve starts 0/60/120, end 170; remaining 60 pauses before layer 2.
+  // Listed small-first, the 50 g spare was replaced on the same line by
+  // the 70 g one before printing a gram (40 g short, "infeasible");
+  // big-first covers exactly: 60 stranded at 60, +70 to 130, pause
+  // before layer 3 (120), +50 to 170. Shelf order is not load order.
+  const curve = [0, 60, 120, 170].map((grams, i) => ({
+    layer: i + 1, line: i * 10, timeSec: i * 600, grams,
+  }));
+  const head = { tool: 0, needGrams: 170, remainingGrams: 60, material: "PLA", color: "Red", tempC: 210, curve };
+  const small = { id: "s50", label: "small50", grams: 50, material: "PLA", color: "Red", tempC: 210 };
+  const big = { id: "s70", label: "big70", grams: 70, material: "PLA", color: "Red", tempC: 210 };
+  for (const spares of [[small, big], [big, small]]) {
+    const plan = planRelay([head], spares);
+    assert.equal(plan.feasible, true);
+    assert.equal(plan.uncoveredGrams, 0);
+    assert.deepEqual(plan.pauses.map((p) => p.spareLabel), ["big70", "small50"]);
+  }
+});

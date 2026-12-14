@@ -505,7 +505,7 @@ export function planRelay(heads, spares, options = {}) {
   // startGrams + its grams; a same-line successor simply overwrites
   // that, and its pause replaces the earlier one (only the last spare
   // of a same-line cluster is ever loaded).
-  const simulate = (headIdx, spares) => {
+  const simulateOrder = (headIdx, spares) => {
     const h = heads[headIdx];
     let emptyAt = remainings[headIdx];
     const events = [];
@@ -538,6 +538,45 @@ export function planRelay(heads, spares, options = {}) {
       uncovered: Math.max(0, needs[headIdx] - emptyAt),
       waste: Math.max(0, emptyAt - needs[headIdx]),
     };
+  };
+
+  // Load order matters because of the stranded tail: the same two
+  // spares listed small-first could both pause on the same line (the
+  // small one replaced before printing a gram, plan 40 g short)
+  // while big-first covered the job. The user lists spares in shelf
+  // order, not load order, so feasibility must not depend on it.
+  // Try the listed order plus largest-first and smallest-first and
+  // keep the best by the planner's own score (uncovered, pauses,
+  // colour mismatches, waste) — never worse than the listed order,
+  // and cheap enough to run inside the subset search.
+  const simulate = (headIdx, spares) => {
+    if (spares.length < 2) return simulateOrder(headIdx, spares);
+    const h = heads[headIdx];
+    const headColour = (h.color || "").trim().toLowerCase();
+    const scoreOf = (sim) => [
+      sim.uncovered,
+      sim.events.length,
+      sim.loaded.filter((s) => {
+        const c = (s.color || "").trim().toLowerCase();
+        return c && headColour && c !== headColour;
+      }).length,
+      sim.waste,
+    ];
+    const orders = [
+      spares,
+      [...spares].sort((a, b) => b.grams - a.grams),
+      [...spares].sort((a, b) => a.grams - b.grams),
+    ];
+    let best = null;
+    const seen = new Set();
+    for (const order of orders) {
+      const key = order.map((s) => usable.indexOf(s)).join(",");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const sim = simulateOrder(headIdx, order);
+      if (!best || better(scoreOf(sim), scoreOf(best))) best = sim;
+    }
+    return best;
   };
 
   const simCache = new Map();
