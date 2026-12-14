@@ -58,14 +58,15 @@ T1 and T3 both run dry, and a 2-colour coaster), and the same files live in
 ## Tests
 
 ```bash
-npm test             # 38 tests, node:test, zero dependencies
+npm test             # 40 tests, node:test, zero dependencies
 ```
 
 Covered: parser totals vs. the slicer metadata trailer, retraction cancellation, absolute-E/G92
 handling, G91/E-format parsing, layer-marker variants, pause-before-runout-layer placement (including a start-G-code purge
 before layer 1),
 assignment optimality (fewest pauses, colour before waste), infeasibility and spare-cap reporting,
-strict-colour mode, pause-block sanitisation, and an end-to-end plan on the bundled demo file.
+strict-colour mode, pause-block sanitisation, an end-to-end plan on the bundled demo file, and
+the UI verdict never claiming success for a file that also extrudes on T4+ (outside the U1's T0–T3).
 
 ## Honest limits
 

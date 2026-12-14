@@ -190,20 +190,35 @@ function update() {
     ["Layers", state.parsed.layerCount],
     ["Tool changes", state.parsed.toolchanges],
     ["Est. print time", formatDuration(state.parsed.timeSec)],
-    ["Filament total", `${totalG.toFixed(1)} g`],
+    ["Filament total", `${totalG.toFixed(1)} g${state.parsed.tools.some((t) => t.tool > 3 && t.filamentMm > 0) ? " (T4+ not counted)" : ""}`],
     ["Prime tower", `${Object.entries(state.parsed.primeTowerMmByTool || {})
       .reduce((sum, [t, mm]) => sum + mmToGrams(mm, heads[Number(t)]?.material || "PLA"), 0).toFixed(1)} g`],
     ["Filament cost", price ? `$${(totalG / 1000 * price).toFixed(2)}` : "—"],
   ].map(([k, v]) => `<div class="stat"><b>${esc(v)}</b>${k}</div>`).join("");
 
   const extraTools = state.parsed.tools.filter((t) => t.tool > 3 && t.filamentMm > 0);
-  const noExtrusion = totalG <= 0.05;
-  state.planValid = !noExtrusion;
+  state.extraTools = extraTools;
+  const extraLabel = extraTools.map((t) => "T" + t.tool).join(", ");
+  // Extrusion on T4+ is real extrusion, just outside the U1's T0–T3:
+  // it must never read as "no extrusion", and a feasible T0–T3 plan
+  // must never read as "this print can finish" while those heads are
+  // unchecked (their filament is not in totalG either).
+  const onlyExtra = totalG <= 0.05 && extraTools.length > 0;
+  const noExtrusion = totalG <= 0.05 && !extraTools.length;
+  state.planValid = !noExtrusion && !onlyExtra;
   const firstPause = plan.pauses[0];
-  $("verdict").className = plan.feasible && !noExtrusion ? "good" : "bad";
-  $("verdict").innerHTML = noExtrusion
+  $("verdict").className = plan.feasible && !noExtrusion && !extraTools.length ? "good" : "bad";
+  $("verdict").innerHTML = onlyExtra
+    ? `<b>⚠️ This file extrudes only on ${extraLabel} — outside the U1's T0–T3.</b>
+       SpoolRelay cannot plan or check those heads, so there is no verdict for this job.
+       Re-slice it for the Snapmaker U1 (four toolheads) and load that file.`
+    : noExtrusion
     ? `<b>⚠️ No extrusion found in this file.</b> It may not be sliced G-code
        (or it is binary G-code). Load a text .gcode file sliced for the U1.`
+    : extraTools.length && plan.feasible
+    ? `<b>⚠️ T0–T3 are covered${plan.totalPauses ? ` with ${plan.totalPauses} planned relay${plan.totalPauses > 1 ? "s" : ""}` : ""}, but this file also extrudes on ${extraLabel}.</b>
+       SpoolRelay only plans the U1's T0–T3, so ${extraLabel} ${extraTools.length > 1 ? "are" : "is"} NOT covered
+       and this plan does <strong>not</strong> prove the print can finish. Re-slice for the U1 before trusting it.`
     : plan.totalPauses === 0 && plan.feasible
     ? `<b>✅ No relays needed.</b> Every loaded spool covers this job with room to spare.`
     : plan.feasible
@@ -213,7 +228,7 @@ function update() {
          Export the pause-ready G-code below and the printer will ask you at exactly the right layer.`
       : `<b>⚠️ This print cannot finish with the spools listed.</b>
          ${plan.uncoveredGrams.toFixed(1)} g short after every compatible spare.
-         Add a spare spool (same material family) or load a fuller spool before starting.`;
+         Add a spare spool (same material family) or load a fuller spool before starting.${extraTools.length ? ` It also extrudes on ${extraLabel}, outside the U1's T0–T3, which this plan does not cover.` : ""}`;
 
   $("head-cards").innerHTML = `<div class="head-cards">` + plan.headPlans.map((hp) => {
     const h = heads[hp.tool];
@@ -279,13 +294,16 @@ function jobSheet() {
     ...(plan.pauses.length
       ? plan.pauses.map((p, i) => `${i + 1}. Before layer ${p.layer} (~${formatDuration(p.timeSec)} in): load "${p.spareLabel}" on T${p.tool}`)
       : ["No pauses needed."]),
+    ...(state.extraTools?.length
+      ? [``, `⚠️ This file also extrudes on ${state.extraTools.map((t) => "T" + t.tool).join(", ")} — outside the U1's T0–T3 and NOT covered by this plan.`]
+      : []),
     ``, `Generated locally by U1 SpoolRelay. Test on a short print before trusting an overnight job.`,
   ];
   return lines.join("\n");
 }
 
 $("btn-export-gcode").addEventListener("click", () => {
-  if (!state.planValid) { alert("No extrusion found in the loaded file — nothing to export."); return; }
+  if (!state.planValid) { alert("No plannable T0–T3 extrusion in the loaded file — nothing to export."); return; }
   const out = insertPauses(state.gcodeText, state.plan.pauses, { command: $("opt-command").value });
   download(state.fileName.replace(/\.gcode$/i, "") + "-spoolrelay.gcode", out);
 });
