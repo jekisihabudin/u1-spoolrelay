@@ -37,7 +37,11 @@ export function gramsToMm(grams, material = "PLA") {
   return (grams * 1000) / (areaMm2 * density);
 }
 
-const TOOL_RE = /^T(\d+)\b/;
+// A toolchange is a bare integer tool number, optionally followed by
+// space-separated params. "T1.5" / "T2x" are not toolchanges: \b let
+// "T1.5" switch to T1 and charge its extrusion to the wrong head
+// (the M104 T1.5 phantom-tool fix, one command over).
+const TOOL_RE = /^T(\d+)(?:\s|$)/;
 const MOVE_RE = /^G[01]\b/;
 // Scientific notation ("E1e-1", uppercased to E1E-1 before parsing)
 // needs the exponent arm, or the value is read as E1 then overwritten
@@ -125,7 +129,7 @@ export function parseGcode(text) {
       .replace(/^N\d+\s*/, "")
       .replace(/\*\d+\s*$/, "")
       .replace(/^G0+(\d)/, "G$1")
-      .replace(/^([GMT]\d+)(?=[A-Z])/, "$1 ");
+      .replace(/^([GM]\d+)(?=[A-Z])/, "$1 ");
     const comment = semi >= 0 ? raw.slice(semi + 1).trim() : "";
 
     if (comment) {
@@ -170,6 +174,11 @@ export function parseGcode(text) {
       }
       if (isLayerMarker(lc) || isBeforeMarker) {
         layerIndex++;
+        // A new layer's segment type is unknown until its TYPE/FEATURE
+        // marker: leaving the prime-tower flag set charged the next
+        // layer's first extrusion to the tower when a slicer emitted
+        // no segment marker for it.
+        inPrimeTower = false;
         snapshotLayer(i);
       } else if (/^(?:TYPE|FEATURE):/.test(lc)) {
         // Prusa marks segments ";TYPE:Prime tower"; Orca/Bambu use

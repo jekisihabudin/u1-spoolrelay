@@ -548,3 +548,20 @@ test("planner load order: small-first listing must not fake infeasibility", () =
     assert.deepEqual(plan.pauses.map((p) => p.spareLabel), ["big70", "small50"]);
   }
 });
+
+test("fractional or glued toolchange creates no phantom switch", () => {
+  // "T1.5" used to switch to T1 (\b between 1 and .), charging the
+  // following extrusion to the wrong head; "T2x" switched to T2.
+  const g = ["M83", "T0", ";LAYER_CHANGE", "G1 X10 E10", "T1.5", "G1 X20 E5", "T2x", "G1 X30 E5"].join("\n");
+  const p = parseGcode(g);
+  assert.deepEqual(p.tools.map((t) => t.tool), [0]);
+  assert.equal(p.tools[0].filamentMm, 20);
+  assert.equal(p.toolchanges, 0);
+});
+
+test("prime-tower flag does not leak into the next layer", () => {
+  // Layer 2 has no TYPE/FEATURE marker: its extrusion is part work,
+  // not tower. The flag used to stay set across LAYER_CHANGE.
+  const g = ["M83", ";LAYER_CHANGE", ";TYPE:Prime tower", "G1 X10 E10", ";LAYER_CHANGE", "G1 X20 E10"].join("\n");
+  assert.equal(parseGcode(g).primeTowerMm, 10);
+});
