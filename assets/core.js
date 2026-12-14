@@ -221,14 +221,18 @@ export function parseGcode(text) {
     }
     if (/^M10[49]\b/.test(code)) {
       const p = parseParams(code);
-      const t = p.T !== undefined ? Math.round(p.T) : currentTool;
+      // T must be a plain non-negative integer: rounding "T1.5" stole
+      // T2's temperature, and "T-1" created a phantom tool -1 in the
+      // tool list. An invalid T assigns the setpoint nowhere.
+      const t = p.T === undefined ? currentTool
+        : Number.isInteger(p.T) && p.T >= 0 ? p.T : null;
       // Keep the hottest setpoint seen: multi-tool slicers drop inactive
       // heads to a standby temp (e.g. M104 S160 T1 after S215), and taking
       // the last value would make a compatible spare look 55 °C off.
       // M109 may wait with R instead of S ("M109 R215 T1"); S wins
       // when both are present.
       const setpoint = p.S !== undefined ? p.S : p.R;
-      if (setpoint !== undefined && setpoint > 0) {
+      if (t !== null && setpoint !== undefined && setpoint > 0) {
         const s = toolState(t);
         s.tempC = Math.max(s.tempC ?? 0, setpoint);
       }
@@ -449,9 +453,13 @@ export function planRelay(heads, spares, options = {}) {
   const needs = heads.map((h) => grams(h.needGrams));
   const remainings = heads.map((h) => grams(h.remainingGrams));
   const deficits = heads.map((h, i) => Math.max(0, needs[i] - remainings[i]));
+  // Normalize every spare through grams(), not just non-finite ones:
+  // a string "90" slipped through as-is and simulate()'s
+  // startGrams + spare.grams concatenated ("0" + "90" = "090"),
+  // under-crediting the spare by 80 g.
   const positive = spares
     .filter((s) => s.grams > 0)
-    .map((s) => (Number.isFinite(s.grams) ? s : { ...s, grams: grams(s.grams) }));
+    .map((s) => ({ ...s, grams: grams(s.grams) }));
   // Exhaustive search is capped so a long spare list cannot hang the
   // browser; anything past the cap is reported, never silently dropped.
   const usable = positive.slice(0, 10);

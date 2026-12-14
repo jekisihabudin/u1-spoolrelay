@@ -498,3 +498,33 @@ test("two spares pausing on the same line: only the last is ever loaded", () => 
   assert.ok(Math.abs(plan.uncoveredGrams - 50) < 1e-9, plan.uncoveredGrams);
   assert.equal(plan.totalPauses, 1);
 });
+
+test("M104 with a negative or fractional T creates no phantom tool", () => {
+  // "T-1" used to add tool -1 to the tool list; "T1.5" rounded to
+  // T2 and stole its temperature. Neither may assign a setpoint.
+  const p = parseGcode([
+    "M83", "M104 S210 T-1", "M104 S230 T1.5", "M104 S215 T1",
+    ";LAYER_CHANGE", "T1", "G1 X10 E5 F1800",
+  ].join("\n"));
+  assert.deepEqual(p.tools.map((t) => t.tool), [1]);
+  assert.equal(p.tools[0].tempC, 215);
+});
+
+test("planner normalizes string spare grams instead of concatenating", () => {
+  // grams: "40" reached simulate() as a string, so emptyAt became
+  // 50 + "40" = "5040" and a 40 g spare "covered" a 100 g job.
+  // Correct: pause before layer 2 (50 g consumed, 10 g stranded),
+  // 50 + 40 = 90 g covered, 10 g short.
+  const curve = [
+    { layer: 1, line: 0, timeSec: 0, grams: 0 },
+    { layer: 2, line: 10, timeSec: 60, grams: 50 },
+    { layer: 3, line: 20, timeSec: 120, grams: 100 },
+  ];
+  const plan = planRelay(
+    [{ tool: 0, needGrams: 100, remainingGrams: 60, material: "PLA", color: "Red", tempC: 210, curve }],
+    [{ id: "s", label: "S", grams: "40", material: "PLA", color: "Red", tempC: 210 }],
+  );
+  assert.equal(plan.feasible, false);
+  assert.ok(Math.abs(plan.uncoveredGrams - 10) < 1e-9, plan.uncoveredGrams);
+  assert.equal(plan.headPlans[0].assignedSpares[0].grams, 40);
+});
