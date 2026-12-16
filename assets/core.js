@@ -42,7 +42,12 @@ export function gramsToMm(grams, material = "PLA") {
 // "T1.5" switch to T1 and charge its extrusion to the wrong head
 // (the M104 T1.5 phantom-tool fix, one command over).
 const TOOL_RE = /^T(\d+)(?:\s|$)/;
-const MOVE_RE = /^G[01]\b/;
+// Command dispatch must not match dotted subcommands: \b let
+// "G90.1"/"G91.1" (arc-centre mode, emitted by arc-welder style
+// output) flip XYZ/E positioning, halving or doubling every later
+// extrusion total. Glued params are normalized to a space above,
+// so rejecting a digit/dot suffix loses no real command spelling.
+const MOVE_RE = /^G[01](?![\d.])/;
 // Scientific notation ("E1e-1", uppercased to E1E-1 before parsing)
 // needs the exponent arm, or the value is read as E1 then overwritten
 // by a phantom E-1 param. The exponent sign is required and must not
@@ -84,6 +89,26 @@ export function parseGcode(text) {
   let pos = { x: 0, y: 0, z: 0 };
   let feedMmMin = 1500;
   let timeSec = 0;
+  // M220/M221 override percentages: speed factor scales every move's
+  // duration, flow factor scales the filament actually extruded for a
+  // commanded E. Ignoring M221 S110 understated consumption by 10% —
+  // a plan could read feasible while the spool ran dry before its
+  // pause. M221 without T is global (Klipper); with T it targets that
+  // tool only (Marlin).
+  let speedFactor = 1;
+  let flowGlobal = 1;
+  const flowByTool = {};
+  const flowFactor = (t) => flowByTool[t] ?? flowGlobal;
+  // M200 volumetric extrusion: E values are mm³, not mm of filament.
+  // Treating them as mm overstates consumption by the filament
+  // cross-section (~2.4× for 1.75 mm), so every plan read infeasible
+  // and pauses landed layers early. M200 D0 disables it again (some
+  // start G-code emits exactly that); without T it is global, with T
+  // it targets that tool, mirroring M221 above. Null = linear E.
+  let volumetricAreaGlobal = null;
+  const volumetricAreaByTool = {};
+  const volumetricArea = (t) =>
+    t in volumetricAreaByTool ? volumetricAreaByTool[t] : volumetricAreaGlobal;
   // Layer numbers are 1-based, matching slicer previews: the first
   // LAYER_CHANGE starts layer 1. `layers` holds one start-of-layer
   // snapshot per layer (cumulative consumption *before* that layer)
@@ -114,6 +139,26 @@ export function parseGcode(text) {
   const notePreLayerExtrusion = (lineNo, delta) => {
     if (layerIndex === 0 && delta > 0 && layers.length === 0) {
       layers.push({ index: 1, z: pos.z, line: lineNo, timeSec, cumMm: {}, start: true });
+    }
+  };
+
+  // Apply one commanded E delta (straight move or arc): the spool
+  // loses delta × flow factor, while ePos stays in commanded units.
+  // Prime-tower accounting is signed, not positive-only: a
+  // retract/deretract pair inside the tower segment otherwise counted
+  // the deretract as new tower filament (10 mm reported as 10.8 mm).
+  const applyExtrusion = (lineNo, delta, dist) => {
+    const area = volumetricArea(currentTool);
+    const actual = (delta * flowFactor(currentTool)) / (area || 1);
+    // E-only moves (retract/deretract/prime) take real time at the
+    // feedrate; with XYZ distance 0 they used to add none, so the
+    // pause clock drifted early on retract-heavy files.
+    if (dist === 0 && actual !== 0) timeSec += (Math.abs(actual) / (feedMmMin * speedFactor)) * 60;
+    notePreLayerExtrusion(lineNo, actual);
+    toolState(currentTool).netMm += actual;
+    if (inPrimeTower && actual !== 0) {
+      primeTowerMm += actual;
+      primeTowerMmByTool[currentTool] = (primeTowerMmByTool[currentTool] || 0) + actual;
     }
   };
 
@@ -205,7 +250,7 @@ export function parseGcode(text) {
       toolState(t);
       continue;
     }
-    if (/^G4\b/.test(code)) {
+    if (/^G4(?![\d.])/.test(code)) {
       // Dwell: G4 S<seconds> / P<milliseconds>. Ignoring it undercounts
       // print time, so every pause clock after a dwell (heat-soak,
       // colour-change waits) read early.
@@ -214,13 +259,38 @@ export function parseGcode(text) {
       if (dwell > 0) timeSec += dwell;
       continue;
     }
-    if (/^M82\b/.test(code)) { absoluteE = true; continue; }
-    if (/^M83\b/.test(code)) { absoluteE = false; continue; }
+    if (/^M200(?![\d.])/.test(code)) {
+      const p = parseParams(code);
+      // D is the filament diameter in mm; D0 turns volumetric off.
+      // An implausible diameter (typo'd D175) is ignored rather than
+      // shrinking consumption toward zero and faking feasibility.
+      if (p.D !== undefined && (p.D === 0 || (p.D >= 0.5 && p.D <= 5))) {
+        const area = p.D === 0 ? null : Math.PI * (p.D / 2) ** 2;
+        if (p.T === undefined) {
+          volumetricAreaGlobal = area;
+          for (const t in volumetricAreaByTool) delete volumetricAreaByTool[t];
+        } else if (Number.isInteger(p.T) && p.T >= 0) {
+          volumetricAreaByTool[p.T] = area;
+        }
+      }
+      continue;
+    }
+    if (/^M22[01](?![\d.])/.test(code)) {
+      const p = parseParams(code);
+      if (p.S !== undefined && p.S > 0) {
+        if (code.startsWith("M220")) speedFactor = p.S / 100;
+        else if (p.T === undefined) { flowGlobal = p.S / 100; for (const t in flowByTool) delete flowByTool[t]; }
+        else if (Number.isInteger(p.T) && p.T >= 0) flowByTool[p.T] = p.S / 100;
+      }
+      continue;
+    }
+    if (/^M82(?![\d.])/.test(code)) { absoluteE = true; continue; }
+    if (/^M83(?![\d.])/.test(code)) { absoluteE = false; continue; }
     // G90/G91 set XYZ positioning and (Klipper/Marlin) the E mode too;
     // a later M82/M83 overrides the E part.
-    if (/^G90\b/.test(code)) { absoluteXYZ = true; absoluteE = true; continue; }
-    if (/^G91\b/.test(code)) { absoluteXYZ = false; absoluteE = false; continue; }
-    if (/^G92\b/.test(code)) {
+    if (/^G90(?![\d.])/.test(code)) { absoluteXYZ = true; absoluteE = true; continue; }
+    if (/^G91(?![\d.])/.test(code)) { absoluteXYZ = false; absoluteE = false; continue; }
+    if (/^G92(?![\d.])/.test(code)) {
       const p = parseParams(code);
       if (p.E !== undefined) toolState(currentTool).ePos = p.E;
       if (p.X !== undefined) pos.x = p.X;
@@ -228,7 +298,21 @@ export function parseGcode(text) {
       if (p.Z !== undefined) pos.z = p.Z;
       continue;
     }
-    if (/^M10[49]\b/.test(code)) {
+    if (/^G28(?![\d.])/.test(code)) {
+      // Homing resets the logical position of the named axes (all of
+      // them when none are named). Leaving pos stale charged the
+      // first move after a home for the distance back from wherever
+      // the head was before it, drifting every later pause clock.
+      const axes = code.slice(3);
+      if (!/[XYZ]/.test(axes)) pos = { x: 0, y: 0, z: 0 };
+      else {
+        if (axes.includes("X")) pos.x = 0;
+        if (axes.includes("Y")) pos.y = 0;
+        if (axes.includes("Z")) pos.z = 0;
+      }
+      continue;
+    }
+    if (/^M10[49](?![\d.])/.test(code)) {
       const p = parseParams(code);
       // T must be a plain non-negative integer: rounding "T1.5" stole
       // T2's temperature, and "T-1" created a phantom tool -1 in the
@@ -255,26 +339,21 @@ export function parseGcode(text) {
       const ny = p.Y !== undefined ? (absoluteXYZ ? p.Y : pos.y + p.Y) : pos.y;
       const nz = p.Z !== undefined ? (absoluteXYZ ? p.Z : pos.z + p.Z) : pos.z;
       const dist = Math.hypot(nx - pos.x, ny - pos.y, nz - pos.z);
-      if (dist > 0) timeSec += (dist / feedMmMin) * 60;
+      if (dist > 0) timeSec += (dist / (feedMmMin * speedFactor)) * 60;
       pos = { x: nx, y: ny, z: nz };
       if (p.E !== undefined) {
         const s = toolState(currentTool);
         const delta = absoluteE ? p.E - s.ePos : p.E;
-        if (absoluteE) s.ePos = p.E;
-        // E-only moves (retract/deretract/prime) take real time at the
-        // feedrate; with XYZ distance 0 they used to add none, so the
-        // pause clock drifted early on retract-heavy files.
-        if (dist === 0 && delta !== 0) timeSec += (Math.abs(delta) / feedMmMin) * 60;
-        notePreLayerExtrusion(i, delta);
-        s.netMm += delta;
-        if (inPrimeTower && delta > 0) {
-          primeTowerMm += delta;
-          primeTowerMmByTool[currentTool] = (primeTowerMmByTool[currentTool] || 0) + delta;
-        }
+        // The logical E position advances in relative mode too:
+        // leaving ePos stale made a later switch to absolute E
+        // (M82/G90 after M83/G91) recount the relative extrusion —
+        // 15 mm relative then absolute E20 read as 35 mm, not 20.
+        if (absoluteE) s.ePos = p.E; else s.ePos += p.E;
+        applyExtrusion(i, delta, dist);
       }
       continue;
     }
-    if (/^G[23]\b/.test(code)) {
+    if (/^G[23](?![\d.])/.test(code)) {
       // Arcs (arc-welder output is mostly G2/G3): extrusion counts
       // like a move, and position/time must advance too — leaving
       // pos stale charged the *next* straight move for the arc's
@@ -296,7 +375,7 @@ export function parseGcode(text) {
         if (r > 0) {
           const a0 = Math.atan2(pos.y - cy, pos.x - cx);
           const a1 = Math.atan2(ny - cy, nx - cx);
-          let sweep = /^G2\b/.test(code) ? a0 - a1 : a1 - a0;
+          let sweep = /^G2(?![\d.])/.test(code) ? a0 - a1 : a1 - a0;
           sweep = ((sweep % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
           if (sweep === 0) sweep = 2 * Math.PI; // full circle
           arcLen = r * sweep;
@@ -307,19 +386,17 @@ export function parseGcode(text) {
         arcLen = Math.abs(p.R) * angle;
       }
       const dist = Math.hypot(arcLen, nz - pos.z);
-      if (dist > 0) timeSec += (dist / feedMmMin) * 60;
+      if (dist > 0) timeSec += (dist / (feedMmMin * speedFactor)) * 60;
       pos = { x: nx, y: ny, z: nz };
       if (p.E !== undefined) {
         const s = toolState(currentTool);
         const delta = absoluteE ? p.E - s.ePos : p.E;
-        if (absoluteE) s.ePos = p.E;
-        if (dist === 0 && delta !== 0) timeSec += (Math.abs(delta) / feedMmMin) * 60;
-        notePreLayerExtrusion(i, delta);
-        s.netMm += delta;
-        if (inPrimeTower && delta > 0) {
-          primeTowerMm += delta;
-          primeTowerMmByTool[currentTool] = (primeTowerMmByTool[currentTool] || 0) + delta;
-        }
+        // The logical E position advances in relative mode too:
+        // leaving ePos stale made a later switch to absolute E
+        // (M82/G90 after M83/G91) recount the relative extrusion —
+        // 15 mm relative then absolute E20 read as 35 mm, not 20.
+        if (absoluteE) s.ePos = p.E; else s.ePos += p.E;
+        applyExtrusion(i, delta, dist);
       }
     }
   }
@@ -348,8 +425,10 @@ export function parseGcode(text) {
     toolchanges,
     layerCount: layerIndex,
     timeSec,
-    primeTowerMm,
-    primeTowerMmByTool,
+    primeTowerMm: Math.max(0, primeTowerMm),
+    primeTowerMmByTool: Object.fromEntries(
+      Object.entries(primeTowerMmByTool).map(([t, mm]) => [t, Math.max(0, mm)])
+    ),
     tools: toolList,
     layers,
     metadata,
@@ -538,7 +617,14 @@ export function planRelay(heads, spares, options = {}) {
         events.push(event);
         loaded.push(spare);
       }
-      emptyAt = at.startGrams + spare.grams;
+      // Credit the spare in head-material grams: need/curve grams
+      // use the head material's density, but a denser same-family
+      // spare (PLA-CF on a PLA head) yields fewer mm per gram.
+      // Gram-for-gram credit called a 100 g PLA-CF spare feasible
+      // for a 100 g PLA job it actually finishes 4.6 g short.
+      const headDensity = (MATERIALS[h.material] || MATERIALS.PLA).density;
+      const spareDensity = (MATERIALS[spare.material] || MATERIALS.PLA).density;
+      emptyAt = at.startGrams + spare.grams * (headDensity / spareDensity);
     }
     return {
       events,
@@ -554,10 +640,15 @@ export function planRelay(heads, spares, options = {}) {
   // small one replaced before printing a gram, plan 40 g short)
   // while big-first covered the job. The user lists spares in shelf
   // order, not load order, so feasibility must not depend on it.
-  // Try the listed order plus largest-first and smallest-first and
-  // keep the best by the planner's own score (uncovered, pauses,
-  // colour mismatches, waste) — never worse than the listed order,
-  // and cheap enough to run inside the subset search.
+  // Listed/largest-first/smallest-first was still not enough: with
+  // three spares the covering order can be a middle permutation
+  // none of those three tries (dummy-proved: 43 g short reported
+  // where another order of the same spares was 19 g short). Try
+  // every permutation up to 4 spares per head (24 orders, cheap
+  // inside the subset search); larger sets keep the three heuristic
+  // orders so a 10-spare list cannot freeze the UI. Keep the best
+  // by the planner's own score (uncovered, pauses, colour
+  // mismatches, waste) — never worse than the listed order.
   const simulate = (headIdx, spares) => {
     if (spares.length < 2) return simulateOrder(headIdx, spares);
     const h = heads[headIdx];
@@ -571,11 +662,17 @@ export function planRelay(heads, spares, options = {}) {
       }).length,
       sim.waste,
     ];
-    const orders = [
-      spares,
-      [...spares].sort((a, b) => b.grams - a.grams),
-      [...spares].sort((a, b) => a.grams - b.grams),
-    ];
+    const permutations = (arr) => arr.length < 2 ? [arr]
+      : arr.flatMap((s, i) =>
+          permutations([...arr.slice(0, i), ...arr.slice(i + 1)])
+            .map((rest) => [s, ...rest]));
+    const orders = spares.length <= 4
+      ? permutations(spares)
+      : [
+          spares,
+          [...spares].sort((a, b) => b.grams - a.grams),
+          [...spares].sort((a, b) => a.grams - b.grams),
+        ];
     let best = null;
     const seen = new Set();
     for (const order of orders) {

@@ -565,3 +565,149 @@ test("prime-tower flag does not leak into the next layer", () => {
   const g = ["M83", ";LAYER_CHANGE", ";TYPE:Prime tower", "G1 X10 E10", ";LAYER_CHANGE", "G1 X20 E10"].join("\n");
   assert.equal(parseGcode(g).primeTowerMm, 10);
 });
+
+test("prime-tower total is net: retract/deretract pairs inside the tower cancel", () => {
+  // Positive-only tower accounting counted the deretract as new tower
+  // filament: 10 mm of tower (with a 0.8 mm retract pair inside the
+  // segment) reported as 10.8 mm, inflating the prime-tower grams.
+  const g = ["M83", ";LAYER_CHANGE", ";TYPE:Prime tower",
+    "G1 X10 E10", "G1 E-0.8", "G1 X20", "G1 E0.8",
+    ";TYPE:Outer wall", "G1 X30 E10"].join("\n");
+  const p = parseGcode(g);
+  assert.ok(Math.abs(p.primeTowerMm - 10) < 1e-9, p.primeTowerMm);
+  assert.ok(Math.abs(p.primeTowerMmByTool[0] - 10) < 1e-9);
+  assert.equal(p.tools[0].filamentMm, 20); // net total unchanged
+  // Same for arc extrusion inside the tower segment.
+  const arc = ["M83", ";LAYER_CHANGE", ";TYPE:Prime tower",
+    "G2 X20 Y0 I10 J0 E5", "G1 E-0.8", "G1 E0.8"].join("\n");
+  assert.ok(Math.abs(parseGcode(arc).primeTowerMm - 5) < 1e-9);
+});
+
+test("planner load order: middle permutation of three spares is tried", () => {
+  // Listed/largest/smallest orders all stranded enough tail to report
+  // 43 g short; the middle permutation 38>81>64 of the same three
+  // spares is only 19 g short. Shelf order must not decide the plan,
+  // so every listing of the same spares gives the same uncovered.
+  const curve = [0, 32, 57, 98, 141, 181].map((grams, i) => ({
+    layer: i + 1, line: i * 10, timeSec: i * 600, grams,
+  }));
+  const head = { tool: 0, needGrams: 181, remainingGrams: 16, material: "PLA", color: "Red", tempC: 210, curve };
+  const mk = (g) => ({ id: "s" + g, label: "s" + g, grams: g, material: "PLA", color: "Red", tempC: 210 });
+  const spares = [mk(38), mk(64), mk(81)];
+  for (const order of [spares, [spares[2], spares[0], spares[1]], [spares[1], spares[2], spares[0]]]) {
+    const plan = planRelay([head], order);
+    assert.equal(plan.uncoveredGrams, 19);
+    assert.deepEqual(plan.pauses.map((p) => p.spareLabel), ["s38", "s81", "s64"]);
+  }
+});
+
+test("dotted arc-mode subcommands do not flip positioning/E mode", () => {
+  // G90.1/G91.1 set arc-centre mode, not XYZ/E positioning: \b let
+  // them match G90/G91, so relative extrusion after G90.1 was read
+  // as absolute (20 mm reported as 10) and absolute extrusion after
+  // G91.1 as relative (15 mm reported as 30).
+  const rel = ["M83", "G91", ";LAYER_CHANGE", "G1 X10 E5", "G90.1",
+    "G1 X10 E5", "G1 X10 E5", ";LAYER_CHANGE", "G1 X10 E5"].join("\n");
+  assert.equal(parseGcode(rel).tools[0].filamentMm, 20);
+  const abs = ["M82", "G90", ";LAYER_CHANGE", "G1 X10 E5", "G91.1",
+    "G1 X20 E10", "G1 X30 E15"].join("\n");
+  assert.equal(parseGcode(abs).tools[0].filamentMm, 15);
+});
+
+test("planner credits a denser same-family spare by volume, not grams", () => {
+  // Need/curve grams use the head material's density. A 100 g PLA-CF
+  // spare (1.30) on a PLA head (1.24) supplies only 95.4 PLA-grams:
+  // gram-for-gram credit called this job feasible and it would have
+  // run dry 4.6 g before the end. The reverse pairing under-credited.
+  const curve = [0, 50, 100].map((grams, i) => ({
+    layer: i + 1, line: i * 10, timeSec: i * 60, grams,
+  }));
+  const plaHead = { tool: 0, needGrams: 100, remainingGrams: 10, material: "PLA", color: "Black", tempC: 210, curve };
+  const cfSpare = { id: "cf", label: "CF", grams: 100, material: "PLA-CF", color: "Black", tempC: 220 };
+  const plan = planRelay([plaHead], [cfSpare]);
+  assert.equal(plan.feasible, false);
+  assert.ok(Math.abs(plan.uncoveredGrams - (100 - 100 * 1.24 / 1.30)) < 1e-9, plan.uncoveredGrams);
+  const cfHead = { ...plaHead, material: "PLA-CF", tempC: 220 };
+  const plaSpare = { id: "pla", label: "PLA", grams: 96, material: "PLA", color: "Black", tempC: 210 };
+  assert.equal(planRelay([cfHead], [plaSpare]).feasible, true);
+});
+
+test("M221 flow factor scales actual consumption, per-tool with T", () => {
+  // M221 S110 extrudes 10% more filament than commanded E: ignoring it
+  // understated the job and a feasible plan ran dry before its pause.
+  // S50 reported 10 mm for 5 mm of real filament, S200 also 10 for 20.
+  const g = ["M83", "M221 S50", ";LAYER_CHANGE", "G1 X10 E10",
+    "M221 S200", "G1 X20 E10", "M221 S100", "G1 X30 E10"].join("\n");
+  assert.equal(parseGcode(g).tools[0].filamentMm, 35); // 5 + 20 + 10
+  // Marlin form targets one tool; the other head keeps 100%.
+  const perTool = ["M83", "M221 T1 S50", ";LAYER_CHANGE",
+    "T0", "G1 X10 E10", "T1", "G1 X20 E10"].join("\n");
+  const p = parseGcode(perTool);
+  assert.equal(p.tools.find((t) => t.tool === 0).filamentMm, 10);
+  assert.equal(p.tools.find((t) => t.tool === 1).filamentMm, 5);
+  // Absolute E: ePos stays in commanded units under a flow factor.
+  const abs = ["M82", "M221 S50", ";LAYER_CHANGE", "G1 X10 E10", "G1 X20 E30"].join("\n");
+  assert.equal(parseGcode(abs).tools[0].filamentMm, 15); // (10 + 20) / 2
+});
+
+test("M220 speed factor scales move time, not dwell", () => {
+  const g = ["M83", ";LAYER_CHANGE", "G1 X60 F3600", // 60 mm at 60 mm/s = 1 s
+    "M220 S50", "G1 X120", // same move at half speed = 2 s
+    "G4 S10"].join("\n"); // dwell is wall-clock, unscaled
+  assert.ok(Math.abs(parseGcode(g).timeSec - 13) < 1e-9, parseGcode(g).timeSec);
+});
+
+test("switching relative to absolute E does not recount relative extrusion", () => {
+  // The logical E position advances in relative mode too. Leaving it
+  // stale made M82/G90 after M83/G91 recount everything relative:
+  // 10 + 5 relative then absolute E20 read as 35 mm, not 20 mm, so
+  // mixed-mode files (absolute purge, relative print, absolute
+  // toolchange prime) planned pauses layers early.
+  const relAbs = ["M83", ";LAYER_CHANGE", "G1 X10 E10", "G1 X20 E5",
+    "M82", "G1 X30 E20"].join("\n");
+  assert.equal(parseGcode(relAbs).tools[0].filamentMm, 20);
+  const absRelAbs = ["M82", ";LAYER_CHANGE", "G1 X10 E10", "M83",
+    "G1 X20 E5", "M82", "G1 X30 E20"].join("\n");
+  assert.equal(parseGcode(absRelAbs).tools[0].filamentMm, 20);
+  const g91g90 = ["G91", ";LAYER_CHANGE", "G1 X10 E10",
+    "G90", "G1 X20 E15"].join("\n");
+  assert.equal(parseGcode(g91g90).tools[0].filamentMm, 15);
+  // Arcs advance the E position the same way.
+  const arc = ["M83", ";LAYER_CHANGE", "G1 X10 Y0 F6000",
+    "G3 X0 Y10 I-10 J0 E10", "M82", "G1 X20 E15"].join("\n");
+  assert.equal(parseGcode(arc).tools[0].filamentMm, 15);
+});
+
+test("M200 volumetric E is mm3, converted by filament cross-section", () => {
+  // Volumetric files command E in mm³: 24.052 mm³ of 1.75 mm
+  // filament is 10 mm, but it read as 24.052 mm — consumption
+  // overstated ~2.4×, every plan infeasible, pauses layers early.
+  const area = Math.PI * (1.75 / 2) ** 2;
+  const g = ["M83", "M200 D1.75", ";LAYER_CHANGE",
+    `G1 X10 E${10 * area}`, "M200 D0", "G1 X20 E5"].join("\n");
+  assert.ok(Math.abs(parseGcode(g).tools[0].filamentMm - 15) < 1e-9);
+  // Per-tool form targets one head; D0 in start G-code (volumetric
+  // explicitly off) leaves linear E untouched.
+  const perTool = ["M83", "M200 T1 D1.75", ";LAYER_CHANGE",
+    "T0", "G1 X10 E10", "T1", `G1 X20 E${10 * area}`].join("\n");
+  const p = parseGcode(perTool);
+  assert.equal(p.tools.find((t) => t.tool === 0).filamentMm, 10);
+  assert.ok(Math.abs(p.tools.find((t) => t.tool === 1).filamentMm - 10) < 1e-9);
+  const off = ["M200 D0", "M83", ";LAYER_CHANGE", "G1 X10 E10"].join("\n");
+  assert.equal(parseGcode(off).tools[0].filamentMm, 10);
+});
+
+test("G28 homing resets position so the next move is not charged from afar", () => {
+  // 200,200 at 100 mm/s = 2.83 s; after homing, X10 is 0.1 s more.
+  // Without the reset the last move was charged from (200,200) and
+  // the pause clock drifted ~2.7 s late on this fragment alone.
+  const g = ["M83", ";LAYER_CHANGE", "G1 X200 Y200 F6000",
+    "G28", "G1 X10 Y0 F6000"].join("\n");
+  const expected = Math.hypot(200, 200) / 100 + 0.1;
+  assert.ok(Math.abs(parseGcode(g).timeSec - expected) < 1e-9, parseGcode(g).timeSec);
+  // Partial home resets only the named axes.
+  const partial = ["M83", ";LAYER_CHANGE", "G1 X200 Y200 F6000",
+    "G28 X", "G1 X10 Y200 F6000"].join("\n");
+  const expectedPartial = Math.hypot(200, 200) / 100 + 0.1;
+  assert.ok(Math.abs(parseGcode(partial).timeSec - expectedPartial) < 1e-9);
+});

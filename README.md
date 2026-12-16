@@ -24,8 +24,9 @@ and turns leftover spools from a liability into a plan.
    prime-tower segments, layer markers, tool temperatures and slicer metadata.
 2. **Converts** extrusion to grams with per-material densities (PLA, PETG, ABS, ASA, TPU, PA-CF, …)
    and builds a cumulative consumption curve per head.
-3. **Optimises** spare-spool assignment across all four heads — exhaustive search over the first
-   10 spares (any beyond that are reported as not considered) minimising, in
+3. **Optimises** spare-spool assignment across all four heads — exhaustive assignment search over the first
+   10 spares (any beyond that are reported as not considered; load order is
+   searched over every permutation up to 4 spares per head) minimising, in
    order: uncovered grams (print fails), number of pauses, colour mismatches, leftover waste.
    Compatibility is enforced: same material family, nozzle-temp window within 20 °C, optional
    exact-colour requirement. Incompatible spares are reported, never silently assigned.
@@ -58,14 +59,19 @@ T1 and T3 both run dry, and a 2-colour coaster), and the same files live in
 ## Tests
 
 ```bash
-npm test             # 45 tests, node:test, zero dependencies
+npm test             # 54 tests, node:test, zero dependencies
 ```
 
 Covered: parser totals vs. the slicer metadata trailer, retraction cancellation, absolute-E/G92
 handling, G91/E-format parsing, layer-marker variants, pause-before-runout-layer placement (including a start-G-code purge
 before layer 1),
 assignment optimality (fewest pauses, colour before waste), infeasibility and spare-cap reporting,
-strict-colour mode, pause-block sanitisation, an end-to-end plan on the bundled demo file, and
+strict-colour mode, dotted arc-mode subcommands (`G90.1`/`G91.1`) not flipping E mode,
+cross-density spare credit (a PLA-CF spare on a PLA head is credited by volume, not grams),
+`M221` flow / `M220` speed override percentages scaling consumption and pause-clock time,
+relative→absolute E mode switches not recounting relative extrusion, `M200` volumetric
+(mm³) E converted by filament cross-section, `G28` homing resetting the position clock,
+pause-block sanitisation, an end-to-end plan on the bundled demo file, and
 the UI verdict never claiming success for a file that also extrudes on T4+ (outside the U1's T0–T3).
 
 ## Honest limits
