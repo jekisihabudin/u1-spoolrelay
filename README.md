@@ -84,7 +84,7 @@ survives `G90` toolchange blocks, and `; WIPE_TOWER_START/END` bounds the prime 
   (extrusion geometry is not realistic) — validate on a small file you sliced yourself. If you own a U1, a validation print of the exported pause G-code is the single
   most valuable contribution — please report the result.
 - On one real Snapmaker Orca file from a U1 owner (Dec 2026), per-tool filament totals still came
-  out ~2.7% below the slicer's footer figures after the layer-count fix — not yet explained, and
+  out ~2.9% below in total (1.6–3.6% per tool) the slicer's footer figures after the layer-count fix — not yet explained, and
   the owner has been asked to retest. Until that gap closes, enter remaining grams a few percent
   low so relays pause early rather than late. Real consumption also depends on
   your purge/prime settings already being in the file (they are, if you sliced with them).
