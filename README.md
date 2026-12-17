@@ -59,7 +59,7 @@ T1 and T3 both run dry, and a 2-colour coaster), and the same files live in
 ## Tests
 
 ```bash
-npm test             # 59 tests, node:test, zero dependencies
+npm test             # 61 tests, node:test, zero dependencies
 ```
 
 Covered: parser totals vs. the slicer metadata trailer, retraction cancellation, absolute-E/G92
@@ -83,10 +83,14 @@ survives `G90` toolchange blocks, and `; WIPE_TOWER_START/END` bounds the prime 
   bundled demo files. The bundled demos are **synthetic planner fixtures, not printable slices**
   (extrusion geometry is not realistic) — validate on a small file you sliced yourself. If you own a U1, a validation print of the exported pause G-code is the single
   most valuable contribution — please report the result.
-- On one real Snapmaker Orca file from a U1 owner (Dec 2026), per-tool filament totals still came
-  out ~2.9% below in total (1.6–3.6% per tool) the slicer's footer figures after the layer-count fix — not yet explained, and
-  the owner has been asked to retest. Until that gap closes, enter remaining grams a few percent
-  low so relays pause early rather than late. Real consumption also depends on
+- Colours, material types and densities are read from the file's settings block, and gram totals
+  prefer the slicer's own footer figures (curve scaled to end exactly there); a filament listed
+  at 0 g is marked unused and excluded from the relay plan. On one real Snapmaker Orca file from
+  a U1 owner (Dec 2026) the parsed extrusion length still came out ~2.9% below the slicer's
+  footer mm, so the curve *shape* may run slightly early even though totals now match.
+- Tool numbers are as sliced: Snapmaker Orca / the touchscreen may remap filaments to different
+  physical heads (Fluidd reportedly does not, and T4+ there prints from head 1) — the planner
+  warns about this; verify the mapping before printing. Real consumption also depends on
   your purge/prime settings already being in the file (they are, if you sliced with them).
   Layer numbers are 1-based, matching slicer previews; a relay pauses before the layer in
   which the spool would run dry, so a few tenths of a gram may remain on the old spool.

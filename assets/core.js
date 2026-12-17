@@ -25,8 +25,8 @@ export const MATERIALS = {
 export const FILAMENT_DIAMETER_MM = 1.75;
 
 /** Grams for a length of 1.75 mm filament. */
-export function mmToGrams(mm, material = "PLA") {
-  const density = (MATERIALS[material] || MATERIALS.PLA).density;
+export function mmToGrams(mm, material = "PLA", densityOverride = null) {
+  const density = densityOverride > 0 ? densityOverride : (MATERIALS[material] || MATERIALS.PLA).density;
   const areaMm2 = Math.PI * (FILAMENT_DIAMETER_MM / 2) ** 2;
   return (mm * areaMm2 * density) / 1000;
 }
@@ -196,7 +196,12 @@ export function parseGcode(text) {
       .replace(/\*\d+\s*$/, "")
       .replace(/^G0+(\d)/, "G$1")
       .replace(/^([GM]\d+)(?=[A-Z])/, "$1 ");
-    const comment = semi >= 0 ? raw.slice(semi + 1).trim() : "";
+    // Orca/Snorca settings lists are ';'-separated themselves
+    // ("; filament_colour = #FFFFFF;#FEC600;..."), so a settings
+    // comment must be read whole, not cut at its first ';'.
+    const wholeComment = raw.trimStart().startsWith(";") ? raw.trimStart().slice(1).trim() : "";
+    const isSettings = /^(filament_colour|extruder_colour|filament_type|filament_density|filament_diameter|filament_settings_id)\s*=/.test(wholeComment);
+    const comment = isSettings ? wholeComment : (semi >= 0 ? raw.slice(semi + 1).trim() : "");
 
     if (comment) {
       const lc = comment.toUpperCase();
@@ -266,7 +271,7 @@ export function parseGcode(text) {
       }
       // slicer metadata, e.g. "; filament used [g] = 12.3, 4.5"
       const meta = comment.match(/^([a-z_ ]+\[[a-z]+\]|[a-z_]+)\s*=\s*(.+)$/i);
-      if (meta && /filament|total|estimated/i.test(meta[1])) {
+      if (meta && /filament|total|estimated|extruder_colour/i.test(meta[1])) {
         metadata[meta[1].trim().toLowerCase()] = meta[2].trim();
       }
     }
@@ -441,14 +446,34 @@ export function parseGcode(text) {
   }
   snapshotLayer(lines.length - 1, true);
 
+  // Slicer settings/footer (Kuzuri, U1 owner): colours/materials come
+  // from the settings block, grams from the slicer footer — a single
+  // assumed density read T0 as 1.3 g where Snorca said 1.41 g
+  // (density 1.32, not PLA-default 1.24). A filament listed at 0 g
+  // is unused and must stay out of the relay plan.
+  const splitList = (v, sep) => v ? v.split(sep).map((x) => x.trim().replace(/^"|"$/g, "")) : [];
+  const colours = splitList(metadata["filament_colour"] || metadata["extruder_colour"], ";");
+  const types = splitList(metadata["filament_type"], ";");
+  const densities = splitList(metadata["filament_density"], ",").map(Number);
+  const slicerGrams = splitList(metadata["filament used [g]"], ",").map(Number);
+  const slicerMm = splitList(metadata["filament used [mm]"], ",").map(Number);
+  const settingCount = Math.max(colours.length, types.length, slicerGrams.length);
+  for (let t = 0; t < settingCount; t++) toolState(t);
   const toolList = [...tools.entries()]
     .sort((a, b) => a[0] - b[0])
-    .map(([tool, s]) => ({
-      tool,
-      filamentMm: Math.max(0, s.netMm),
-      changes: s.changes,
-      tempC: s.tempC,
-    }));
+    .map(([tool, s]) => {
+      const filamentMm = Math.max(0, s.netMm);
+      const sg = Number.isFinite(slicerGrams[tool]) ? slicerGrams[tool] : null;
+      return {
+        tool, filamentMm, changes: s.changes, tempC: s.tempC,
+        color: colours[tool] || null,
+        materialType: types[tool] || null,
+        density: densities[tool] > 0 ? densities[tool] : null,
+        slicerGrams: sg,
+        slicerMm: Number.isFinite(slicerMm[tool]) ? slicerMm[tool] : null,
+        used: sg !== null ? sg > 0 : filamentMm > 0,
+      };
+    });
 
   return {
     lines: lines.length,
@@ -468,12 +493,35 @@ export function parseGcode(text) {
 
 /** Cumulative grams consumed by `tool` at each recorded layer point. */
 export function consumptionCurve(parsed, tool, material = "PLA") {
+  const info = parsed.tools?.find((t) => t.tool === tool);
+  // Prefer the slicer's own gram total: scale the parsed curve so it
+  // ends exactly there (shape from extrusion, total from Snorca).
+  const scale = info?.slicerGrams > 0 && info.filamentMm > 0
+    ? info.slicerGrams / mmToGrams(info.filamentMm, material, info.density) : 1;
   return parsed.layers.map((l) => ({
     layer: l.index,
     line: l.line,
     timeSec: l.timeSec,
-    grams: mmToGrams(Math.max(0, l.cumMm[tool] || 0), material),
+    grams: mmToGrams(Math.max(0, l.cumMm[tool] || 0), material, info?.density) * scale,
   }));
+}
+
+/** Warnings a U1 owner flagged: T numbers may be remapped to
+ * physical heads by Snorca/touchscreen (Fluidd reportedly does not
+ * remap, and T4+ there prints from head 1), so a plan keyed to T
+ * numbers must say so instead of assuming T = physical head. */
+export function filamentWarnings(parsed) {
+  const warnings = [];
+  const used = (parsed.tools || []).filter((t) => t.used);
+  if (used.length) warnings.push(
+    "Tool numbers are as sliced: Snapmaker Orca / the touchscreen may remap filaments to different physical heads — verify the mapping before printing (Fluidd reportedly does not remap).");
+  const extra = used.filter((t) => t.tool > 3);
+  if (extra.length) warnings.push(
+    `This file uses ${extra.map((t) => "T" + t.tool).join(", ")} beyond the U1's four heads; via Fluidd, T4+ reportedly prints from head 1. SpoolRelay does not plan those heads.`);
+  const unused = (parsed.tools || []).filter((t) => !t.used && t.slicerGrams === 0);
+  if (unused.length) warnings.push(
+    `${unused.map((t) => "T" + t.tool).join(", ")} listed at 0 g by the slicer — marked unused and excluded from the relay plan.`);
+  return warnings;
 }
 
 /**

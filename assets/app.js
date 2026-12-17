@@ -1,6 +1,6 @@
 import {
   MATERIALS, parseGcode, consumptionCurve, planRelay, insertPauses,
-  mmToGrams, gramsToMm, formatDuration,
+  mmToGrams, gramsToMm, formatDuration, filamentWarnings,
 } from "./core.js";
 
 const TOOL_COLORS = ["#38bdf8", "#fb923c", "#2dd4bf", "#e7e5e4"];
@@ -135,7 +135,11 @@ function renderSpares() {
 function buildHeads() {
   return state.heads.map((h) => {
     const toolInfo = state.parsed.tools.find((t) => t.tool === h.tool);
-    const needGrams = toolInfo ? mmToGrams(toolInfo.filamentMm, h.material) : 0;
+    // Slicer grams win over assumed density (Kuzuri: 1.41 g, not 1.3 g);
+    // a filament the slicer lists at 0 g is unused — no relay for it.
+    const needGrams = !toolInfo || toolInfo.used === false ? 0
+      : toolInfo.slicerGrams > 0 ? toolInfo.slicerGrams
+      : mmToGrams(toolInfo.filamentMm, h.material, toolInfo.density);
     // Compatibility must use the temperature the file was sliced at,
     // not the demo defaults. Head temp is not editable in the UI, so
     // when the file carries no M104/M109 for this head the honest
@@ -192,7 +196,7 @@ function update() {
     ["Est. print time", formatDuration(state.parsed.timeSec)],
     ["Filament total", `${totalG.toFixed(1)} g${state.parsed.tools.some((t) => t.tool > 3 && t.filamentMm > 0) ? " (T4+ not counted)" : ""}`],
     ["Prime tower", `${Object.entries(state.parsed.primeTowerMmByTool || {})
-      .reduce((sum, [t, mm]) => sum + mmToGrams(mm, heads[Number(t)]?.material || "PLA"), 0).toFixed(1)} g`],
+      .reduce((sum, [t, mm]) => sum + mmToGrams(mm, heads[Number(t)]?.material || "PLA", state.parsed.tools.find((x) => x.tool === Number(t))?.density), 0).toFixed(1)} g`],
     ["Filament cost", price ? `$${(totalG / 1000 * price).toFixed(2)}` : "—"],
   ].map(([k, v]) => `<div class="stat"><b>${esc(v)}</b>${k}</div>`).join("");
 
@@ -257,7 +261,7 @@ function update() {
         <td>${esc(p.spareLabel)}</td><td>${p.atGrams.toFixed(1)} g</td></tr>`).join("") + `</tbody></table>`
     : `<p class="hint">No pauses required for this job with the current spools.</p>`;
 
-  const allWarnings = [...plan.warnings];
+  const allWarnings = [...plan.warnings, ...filamentWarnings(state.parsed)];
   if (extraTools.length) {
     allWarnings.push(`This file also extrudes on ${extraTools.map((t) => "T" + t.tool).join(", ")} — SpoolRelay only plans the U1's T0–T3, so those heads are NOT covered by this plan.`);
   }
@@ -269,6 +273,13 @@ function loadGcode(name, text) {
   state.fileName = name;
   state.gcodeText = text;
   state.parsed = parseGcode(text);
+  // Colours/materials from the file's settings block, not demo defaults.
+  for (const h of state.heads) {
+    const info = state.parsed.tools.find((t) => t.tool === h.tool);
+    if (info?.color) h.color = info.color;
+    if (info?.materialType && MATERIALS[info.materialType]) h.material = info.materialType;
+  }
+  renderHeads();
   update();
 }
 
@@ -297,6 +308,7 @@ function jobSheet() {
     ...(state.extraTools?.length
       ? [``, `⚠️ This file also extrudes on ${state.extraTools.map((t) => "T" + t.tool).join(", ")} — outside the U1's T0–T3 and NOT covered by this plan.`]
       : []),
+    ``, ...filamentWarnings(state.parsed).map((w) => `⚠️ ${w}`),
     ``, `Generated locally by U1 SpoolRelay. Test on a short print before trusting an overnight job.`,
   ];
   return lines.join("\n");

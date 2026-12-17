@@ -762,3 +762,33 @@ test("Orca config footer keys are not layer markers", () => {
     "; before_layer_change_gcode = G92 E0", "; layer_change_gcode = "].join("\n");
   assert.equal(parseGcode(g).layerCount, 2);
 });
+
+test("Kuzuri feedback: settings colours/types/density + slicer grams + unused", async () => {
+  const { filamentWarnings } = await import("../assets/core.js");
+  const g = ["M83", ";LAYER_CHANGE", "T0", "G1 X10 E431.18", "T1", "G1 X20 E269.79",
+    "; filament used [mm] = 443.18, 279.79, 91.28, 0.00",
+    "; filament used [g] = 1.41, 0.85, 0.28, 0.00",
+    "; extruder_colour = #FFFFFF;#FEC600;#000000;#00C1AE",
+    "; filament_colour = #FFFFFF;#FEC600;#000000;#00C1AE",
+    "; filament_density = 1.32,1.26,1.26,1.26",
+    "; filament_type = PLA;PLA;PLA;PLA"].join("\n");
+  const p = parseGcode(g);
+  assert.deepEqual(p.tools.map((t) => t.color), ["#FFFFFF", "#FEC600", "#000000", "#00C1AE"]);
+  assert.equal(p.tools[0].density, 1.32);
+  assert.equal(p.tools[3].used, false); // 0 g = unused, out of relay plan
+  assert.ok(Math.abs(consumptionCurve(p, 0).at(-1).grams - 1.41) < 1e-9);
+  assert.ok(filamentWarnings(p).some((w) => /remap/.test(w)));
+  assert.ok(filamentWarnings(p).some((w) => /T3.*unused/.test(w)));
+});
+
+test("5-colour file: T4 parsed, warned, not planned as a U1 head", async () => {
+  const { filamentWarnings } = await import("../assets/core.js");
+  const g = ["M83", ";LAYER_CHANGE", "T4", "G1 X10 E100",
+    "; filament used [g] = 1, 1, 1, 1, 2",
+    "; filament_colour = #111111;#222222;#333333;#444444;#555555",
+    "; filament_type = PLA;PLA;PLA;PLA;PLA"].join("\n");
+  const p = parseGcode(g);
+  assert.equal(p.tools.length, 5);
+  assert.equal(p.tools[4].used, true);
+  assert.ok(filamentWarnings(p).some((w) => /T4/.test(w) && /head 1/.test(w)));
+});
