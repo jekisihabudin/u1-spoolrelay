@@ -164,8 +164,8 @@ test("BEFORE_LAYER_CHANGE counts once, with or without LAYER_CHANGE", () => {
   const prusa = ["M83", ";BEFORE_LAYER_CHANGE", "G1 E1", ";AFTER_LAYER_CHANGE",
     ";BEFORE_LAYER_CHANGE", "G1 E1", ";AFTER_LAYER_CHANGE"].join("\n");
   assert.equal(parseGcode(prusa).layerCount, 2);
-  const both = ["M83", ";BEFORE_LAYER_CHANGE", ";LAYER_CHANGE", "G1 E1",
-    ";BEFORE_LAYER_CHANGE", ";LAYER_CHANGE", "G1 E1"].join("\n");
+  const both = ["M83", ";BEFORE_LAYER_CHANGE", ";LAYER_CHANGE", "G1 X10 E1",
+    ";BEFORE_LAYER_CHANGE", ";LAYER_CHANGE", "G1 X20 E1"].join("\n");
   assert.equal(parseGcode(both).layerCount, 2);
 });
 
@@ -751,4 +751,10 @@ test("prime tower ignores E-only unretract straddling its boundary", () => {
   const p = parseGcode(g);
   assert.equal(p.primeTowerMm, 5);
   assert.equal(p.tools[0].filamentMm, 10);
+});
+
+test("Orca config footer keys are not layer markers", () => {
+  const g = ["M83", ";LAYER_CHANGE", "G1 X10 E1", ";LAYER_CHANGE", "G1 X20 E1",
+    "; before_layer_change_gcode = G92 E0", "; layer_change_gcode = "].join("\n");
+  assert.equal(parseGcode(g).layerCount, 2);
 });

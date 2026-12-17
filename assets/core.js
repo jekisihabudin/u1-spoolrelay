@@ -123,6 +123,8 @@ export function parseGcode(text) {
   // during layer N must pause before layer N starts, so runoutPoint
   // needs the start snapshot of N, not the end snapshot of N.
   let layerIndex = 0;
+  const hasPrimaryLayerMarker = lines.some((l) =>
+    /^\s*;\s*(?:LAYER_CHANGE|CHANGE_LAYER)(?![_A-Z])/i.test(l));
   let inPrimeTower = false;
   let primeTowerMm = 0;
   const primeTowerMmByTool = {};
@@ -168,7 +170,7 @@ export function parseGcode(text) {
     // feedrate; with XYZ distance 0 they used to add none, so the
     // pause clock drifted early on retract-heavy files.
     if (dist === 0 && actual !== 0) timeSec += (Math.abs(actual) / (feedMmMin * speedFactor)) * 60;
-    if (actual > 0) extrudedSinceLayerMarker = true;
+    if (actual > 0 && (dist > 0 || !hasPrimaryLayerMarker)) extrudedSinceLayerMarker = true; // E-only deretract between duplicate markers must not re-arm
     notePreLayerExtrusion(lineNo, actual);
     toolState(currentTool).netMm += actual;
     // E-only retract/unretract pairs straddle the tower boundary:
@@ -181,8 +183,6 @@ export function parseGcode(text) {
     }
   };
 
-  const hasPrimaryLayerMarker = lines.some((l) =>
-    /^\s*;\s*(?:LAYER_CHANGE|CHANGE_LAYER)\b/i.test(l));
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     const semi = raw.indexOf(";");
@@ -209,7 +209,7 @@ export function parseGcode(text) {
       // LAYER_CHANGE, counting every layer twice and doubling every
       // reported runout layer number.
       const isLayerMarker = (s) =>
-        s.startsWith("LAYER_CHANGE") || s.startsWith("CHANGE_LAYER") ||
+        /^(?:LAYER_CHANGE|CHANGE_LAYER)(?![_A-Z])/.test(s) ||
         /^LAYER:\s*\d/.test(s) || /^LAYER\s+\d+\b/.test(s);
       // PrusaSlicer emits BEFORE_LAYER_CHANGE as its layer marker, but
       // some profiles emit it before a LAYER_CHANGE marker, with
@@ -221,14 +221,14 @@ export function parseGcode(text) {
       // starting — a TYPE/FEATURE segment or a printing move — means
       // BEFORE was the marker; retracts (E-only) do not count.
       let isBeforeMarker = false;
-      if (lc.startsWith("BEFORE_LAYER_CHANGE") && !hasPrimaryLayerMarker) {
+      if (/^BEFORE_LAYER_CHANGE(?![_A-Z])/.test(lc) && !hasPrimaryLayerMarker) {
         isBeforeMarker = true;
         for (let j = i + 1; j < Math.min(lines.length, i + 101); j++) {
           const aheadRaw = lines[j];
           const aheadSemi = aheadRaw.indexOf(";");
           const ahead = (aheadSemi >= 0 ? aheadRaw.slice(aheadSemi + 1) : "").trim().toUpperCase();
           if (isLayerMarker(ahead)) { isBeforeMarker = false; break; }
-          if (ahead.startsWith("AFTER_LAYER_CHANGE") || ahead.startsWith("BEFORE_LAYER_CHANGE")) break;
+          if (/^(?:AFTER|BEFORE)_LAYER_CHANGE(?![_A-Z])/.test(ahead)) break;
           if (/^(?:TYPE|FEATURE):/.test(ahead)) break;
           const aheadCode = (aheadSemi >= 0 ? aheadRaw.slice(0, aheadSemi) : aheadRaw)
             .trim().toUpperCase().replace(/^N\d+\s*/, "").replace(/^G0+(\d)/, "G$1");
