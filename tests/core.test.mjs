@@ -711,3 +711,44 @@ test("G28 homing resets position so the next move is not charged from afar", () 
   const expectedPartial = Math.hypot(200, 200) / 100 + 0.1;
   assert.ok(Math.abs(parseGcode(partial).timeSec - expectedPartial) < 1e-9);
 });
+
+test("Snorca multi-marker layers count once (Kuzuri fixture)", () => {
+  // Snapmaker Orca U1 profiles emit BEFORE/AFTER custom G-code around
+  // the native LAYER_CHANGE; counting every marker doubled 46 layers
+  // to 92. Markers with no extrusion between them are one layer.
+  const snorca = ["M83",
+    ";BEFORE_LAYER_CHANGE", ";0.2", "G92 E0", ";AFTER_LAYER_CHANGE", ";0.2",
+    ";LAYER_CHANGE", ";Z:0.2", "; layer num/total_layer_count: 1/2",
+    "G1 X10 E1",
+    ";BEFORE_LAYER_CHANGE", ";0.4", "G92 E0", ";AFTER_LAYER_CHANGE", ";0.4",
+    ";LAYER_CHANGE", ";Z:0.4", "; layer num/total_layer_count: 2/2",
+    "G1 X20 E1"].join("\n");
+  const p = parseGcode(snorca);
+  assert.equal(p.layerCount, 2);
+  assert.equal(p.tools[0].filamentMm, 2);
+  const bothKinds = ["M83", "; CHANGE_LAYER", ";LAYER_CHANGE", "G1 X10 E1",
+    "; CHANGE_LAYER", ";LAYER_CHANGE", "G1 X20 E1"].join("\n");
+  assert.equal(parseGcode(bothKinds).layerCount, 2);
+});
+
+test("Snorca WIPE_TOWER markers charge prime tower", () => {
+  const g = ["M83", ";LAYER_CHANGE", "; WIPE_TOWER_START", "G1 X10 E10",
+    "; WIPE_TOWER_END", ";TYPE:Outer wall", "G1 X20 E5"].join("\n");
+  const p = parseGcode(g);
+  assert.equal(p.primeTowerMm, 10);
+  assert.equal(p.tools[0].filamentMm, 15);
+});
+
+test("Klipper M83 relative E survives G90 toolchange blocks (Kuzuri)", () => {
+  const g = ["M83", ";LAYER_CHANGE", "T1", "G90", "G1 E-2", "G1 E2",
+    "G1 X10 E5", "G1 X20 E5"].join("\n");
+  assert.equal(parseGcode(g).tools.find((t) => t.tool === 1).filamentMm, 10);
+});
+
+test("prime tower ignores E-only unretract straddling its boundary", () => {
+  const g = ["M83", ";LAYER_CHANGE", "G1 E-10", ";TYPE:Prime tower",
+    "G1 E10", "G1 X10 E5", ";TYPE:Outer wall", "G1 X20 E5"].join("\n");
+  const p = parseGcode(g);
+  assert.equal(p.primeTowerMm, 5);
+  assert.equal(p.tools[0].filamentMm, 10);
+});

@@ -84,8 +84,15 @@ export function parseGcode(text) {
   };
 
   let currentTool = 0;
-  let absoluteE = true;
+  // Klipper (U1 firmware): M83 forces relative E even under G90, and
+  // G90 in U1 toolchange blocks does not cancel it. Marlin semantics
+  // (G90 -> absolute E) telescoped every relative model extrusion
+  // after the first toolchange (Kuzuri fixture: total 2.53 g, prime
+  // tower 1.91 g of it). M82/M83 set an explicit E override; G90/G91
+  // only move XYZ, and with no override E follows XYZ (G91 relative).
+  let eOverrideRelative = null;
   let absoluteXYZ = true;
+  const absoluteE = () => eOverrideRelative === null ? absoluteXYZ : !eOverrideRelative;
   let pos = { x: 0, y: 0, z: 0 };
   let feedMmMin = 1500;
   let timeSec = 0;
@@ -123,6 +130,13 @@ export function parseGcode(text) {
   const metadata = {};
   let toolchanges = 0;
   let moves = 0;
+  // Snorca/Orca U1 profiles can emit several layer markers for one
+  // layer (BEFORE/AFTER custom G-code plus native LAYER_CHANGE, or
+  // CHANGE_LAYER plus LAYER_CHANGE) with only travel/temp/toolchange
+  // lines between them. Counting each doubled the reported layers
+  // (Kuzuri fixture, Snorca v2.4.2: 92 shown for 46 layers). A marker
+  // with no extrusion since the previous marker is the same layer.
+  let extrudedSinceLayerMarker = true;
 
   const snapshotLayer = (lineNo, end = false) => {
     const cumMm = {};
@@ -154,14 +168,21 @@ export function parseGcode(text) {
     // feedrate; with XYZ distance 0 they used to add none, so the
     // pause clock drifted early on retract-heavy files.
     if (dist === 0 && actual !== 0) timeSec += (Math.abs(actual) / (feedMmMin * speedFactor)) * 60;
+    if (actual > 0) extrudedSinceLayerMarker = true;
     notePreLayerExtrusion(lineNo, actual);
     toolState(currentTool).netMm += actual;
-    if (inPrimeTower && actual !== 0) {
+    // E-only retract/unretract pairs straddle the tower boundary:
+    // counting the unretract inside credited ~10 mm of phantom
+    // tower filament per toolchange. Tower filament is laid down
+    // on XY moves; E-only moves are retract debt, not tower.
+    if (inPrimeTower && actual !== 0 && dist > 0) {
       primeTowerMm += actual;
       primeTowerMmByTool[currentTool] = (primeTowerMmByTool[currentTool] || 0) + actual;
     }
   };
 
+  const hasPrimaryLayerMarker = lines.some((l) =>
+    /^\s*;\s*(?:LAYER_CHANGE|CHANGE_LAYER)\b/i.test(l));
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     const semi = raw.indexOf(";");
@@ -200,7 +221,7 @@ export function parseGcode(text) {
       // starting — a TYPE/FEATURE segment or a printing move — means
       // BEFORE was the marker; retracts (E-only) do not count.
       let isBeforeMarker = false;
-      if (lc.startsWith("BEFORE_LAYER_CHANGE")) {
+      if (lc.startsWith("BEFORE_LAYER_CHANGE") && !hasPrimaryLayerMarker) {
         isBeforeMarker = true;
         for (let j = i + 1; j < Math.min(lines.length, i + 101); j++) {
           const aheadRaw = lines[j];
@@ -217,7 +238,8 @@ export function parseGcode(text) {
           }
         }
       }
-      if (isLayerMarker(lc) || isBeforeMarker) {
+      if ((isLayerMarker(lc) || isBeforeMarker) && extrudedSinceLayerMarker) {
+        extrudedSinceLayerMarker = false;
         layerIndex++;
         // A new layer's segment type is unknown until its TYPE/FEATURE
         // marker: leaving the prime-tower flag set charged the next
@@ -225,6 +247,13 @@ export function parseGcode(text) {
         // no segment marker for it.
         inPrimeTower = false;
         snapshotLayer(i);
+      } else if (lc.startsWith("WIPE_TOWER_START") || lc.startsWith("CP EMPTY GRID START")) {
+        // Snapmaker Orca marks tower segments with WIPE_TOWER_START/END
+        // (and CP EMPTY GRID for sparse-layer upkeep) instead of, or as
+        // well as, TYPE:Prime tower.
+        inPrimeTower = true;
+      } else if (lc.startsWith("WIPE_TOWER_END") || lc.startsWith("CP EMPTY GRID END")) {
+        inPrimeTower = false;
       } else if (/^(?:TYPE|FEATURE):/.test(lc)) {
         // Prusa marks segments ";TYPE:Prime tower"; Orca/Bambu use
         // "; FEATURE: Prime tower" for the same thing. Reading only
@@ -284,12 +313,10 @@ export function parseGcode(text) {
       }
       continue;
     }
-    if (/^M82(?![\d.])/.test(code)) { absoluteE = true; continue; }
-    if (/^M83(?![\d.])/.test(code)) { absoluteE = false; continue; }
-    // G90/G91 set XYZ positioning and (Klipper/Marlin) the E mode too;
-    // a later M82/M83 overrides the E part.
-    if (/^G90(?![\d.])/.test(code)) { absoluteXYZ = true; absoluteE = true; continue; }
-    if (/^G91(?![\d.])/.test(code)) { absoluteXYZ = false; absoluteE = false; continue; }
+    if (/^M82(?![\d.])/.test(code)) { eOverrideRelative = false; continue; }
+    if (/^M83(?![\d.])/.test(code)) { eOverrideRelative = true; continue; }
+    if (/^G90(?![\d.])/.test(code)) { absoluteXYZ = true; continue; }
+    if (/^G91(?![\d.])/.test(code)) { absoluteXYZ = false; continue; }
     if (/^G92(?![\d.])/.test(code)) {
       const p = parseParams(code);
       if (p.E !== undefined) toolState(currentTool).ePos = p.E;
@@ -343,12 +370,12 @@ export function parseGcode(text) {
       pos = { x: nx, y: ny, z: nz };
       if (p.E !== undefined) {
         const s = toolState(currentTool);
-        const delta = absoluteE ? p.E - s.ePos : p.E;
+        const delta = absoluteE() ? p.E - s.ePos : p.E;
         // The logical E position advances in relative mode too:
         // leaving ePos stale made a later switch to absolute E
         // (M82/G90 after M83/G91) recount the relative extrusion —
         // 15 mm relative then absolute E20 read as 35 mm, not 20.
-        if (absoluteE) s.ePos = p.E; else s.ePos += p.E;
+        if (absoluteE()) s.ePos = p.E; else s.ePos += p.E;
         applyExtrusion(i, delta, dist);
       }
       continue;
@@ -390,12 +417,12 @@ export function parseGcode(text) {
       pos = { x: nx, y: ny, z: nz };
       if (p.E !== undefined) {
         const s = toolState(currentTool);
-        const delta = absoluteE ? p.E - s.ePos : p.E;
+        const delta = absoluteE() ? p.E - s.ePos : p.E;
         // The logical E position advances in relative mode too:
         // leaving ePos stale made a later switch to absolute E
         // (M82/G90 after M83/G91) recount the relative extrusion —
         // 15 mm relative then absolute E20 read as 35 mm, not 20.
-        if (absoluteE) s.ePos = p.E; else s.ePos += p.E;
+        if (absoluteE()) s.ePos = p.E; else s.ePos += p.E;
         applyExtrusion(i, delta, dist);
       }
     }
