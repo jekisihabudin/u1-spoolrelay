@@ -38,6 +38,8 @@ Everything runs locally in the browser. No account, no upload, works offline.
 
 ## Try it
 
+**Live demo:** https://jekisihabudin.github.io/u1-spoolrelay/
+
 ```bash
 npm run serve        # then open http://localhost:8000
 ```

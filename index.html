@@ -86,7 +86,7 @@
   <section id="how" class="how">
     <h2>How it works</h2>
     <div class="how-grid">
-      <article><span>1</span><h3>Parse</h3><p>Net extrusion is tracked per toolhead (retractions cancel out), across absolute/relative E modes, G92 resets and prime-tower segments — then converted to grams with real material densities.</p></article>
+      <article><span>1</span><h3>Parse</h3><p>Peak net extrusion is tracked per toolhead (a park retract that is never deretracted still counts against the spool), across absolute/relative E modes, G92 resets and prime-tower segments — then converted to grams with real material densities, preferring the slicer's own footer totals.</p></article>
       <article><span>2</span><h3>Optimise</h3><p>Every compatible assignment of your spare spools to the four heads is searched. The winner minimises uncovered grams first, then pauses, then colour mismatches, then waste.</p></article>
       <article><span>3</span><h3>Relay</h3><p>Each swap is scheduled at the exact layer boundary where capacity runs out, and written into the exported G-code with an on-screen <code>M117</code> prompt naming the spool to load.</p></article>
     </div>
@@ -98,7 +98,7 @@
       <li><strong>Why four heads change everything:</strong> on a single-nozzle AMS machine one spool feeds everything; on the U1 four spools drain in parallel at different rates, so “total filament” hides four independent runout risks.</li>
       <li><strong>Compatibility rules:</strong> same material family (PLA ≠ PETG), nozzle-temperature window within 20 °C, optional exact-colour requirement. Incompatible spares are reported, never silently assigned.</li>
       <li><strong>Verified logic:</strong> the parser/planner core is dependency-free and covered by unit tests (<code>npm test</code>) — including retraction accounting, absolute-E resets, runout interpolation and assignment optimality on known cases.</li>
-      <li><strong>Honest limits:</strong> built and tested without a physical U1, against Snapmaker Orca-style G-code and bundled demo files (synthetic planner fixtures, not printable slices — validate on a small file you sliced yourself). Layer numbers are 1-based; relays pause before the layer that would run dry. Print-time estimates come from feedrates and ignore acceleration; gram figures are exact for the extrusion the slicer commanded.</li>
+      <li><strong>Honest limits:</strong> built and tested without a physical U1, against Snapmaker Orca-style G-code and bundled demo files (synthetic planner fixtures, not printable slices — validate on a small file you sliced yourself). Layer numbers are 1-based; relays pause before the layer that would run dry. Print-time estimates come from feedrates and ignore acceleration. Tool numbers are as sliced — Snapmaker Orca / the touchscreen may remap filaments to different physical heads, so verify the mapping before printing; files with more than four colours (T4+) are parsed and warned about, not planned as U1 heads.</li>
     </ul>
   </section>
 </main>
