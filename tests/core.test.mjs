@@ -729,6 +729,10 @@ test("Snorca multi-marker layers count once (Kuzuri fixture)", () => {
   const bothKinds = ["M83", "; CHANGE_LAYER", ";LAYER_CHANGE", "G1 X10 E1",
     "; CHANGE_LAYER", ";LAYER_CHANGE", "G1 X20 E1"].join("\n");
   assert.equal(parseGcode(bothKinds).layerCount, 2);
+  // Snorca end G-code echoes "; layer 45" (0-based last layer) after the
+  // final extrusion; it is not a Simplify3D marker in a LAYER_CHANGE
+  // file and must not add a phantom layer (46 read as 47).
+  assert.equal(parseGcode(snorca + "\n; layer 1\n; max_layer_z 0.4").layerCount, 2);
 });
 
 test("Snorca WIPE_TOWER markers charge prime tower", () => {

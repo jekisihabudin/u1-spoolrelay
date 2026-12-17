@@ -207,10 +207,14 @@ export function parseGcode(text) {
       // also matches Orca's per-layer info line
       // "; layer num/total_layer_count: 1/140" sitting right under
       // LAYER_CHANGE, counting every layer twice and doubling every
-      // reported runout layer number.
+      // reported runout layer number. "layer <n>" only counts when no
+      // primary marker exists: Snorca end G-code echoes "; layer 45"
+      // (0-based last layer) after the final extrusion, which added a
+      // phantom 47th layer to Kuzuri's 46-layer fixture.
       const isLayerMarker = (s) =>
         /^(?:LAYER_CHANGE|CHANGE_LAYER)(?![_A-Z])/.test(s) ||
-        /^LAYER:\s*\d/.test(s) || /^LAYER\s+\d+\b/.test(s);
+        /^LAYER:\s*\d/.test(s) ||
+        (!hasPrimaryLayerMarker && /^LAYER\s+\d+\b/.test(s));
       // PrusaSlicer emits BEFORE_LAYER_CHANGE as its layer marker, but
       // some profiles emit it before a LAYER_CHANGE marker, with
       // toolchange/temperature/travel lines in between. Only count
