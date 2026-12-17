@@ -59,7 +59,7 @@ T1 and T3 both run dry, and a 2-colour coaster), and the same files live in
 ## Tests
 
 ```bash
-npm test             # 54 tests, node:test, zero dependencies
+npm test             # 59 tests, node:test, zero dependencies
 ```
 
 Covered: parser totals vs. the slicer metadata trailer, retraction cancellation, absolute-E/G92
@@ -71,8 +71,11 @@ cross-density spare credit (a PLA-CF spare on a PLA head is credited by volume, 
 `M221` flow / `M220` speed override percentages scaling consumption and pause-clock time,
 relative→absolute E mode switches not recounting relative extrusion, `M200` volumetric
 (mm³) E converted by filament cross-section, `G28` homing resetting the position clock,
-pause-block sanitisation, an end-to-end plan on the bundled demo file, and
-the UI verdict never claiming success for a file that also extrudes on T4+ (outside the U1's T0–T3).
+pause-block sanitisation, an end-to-end plan on the bundled demo file,
+the UI verdict never claiming success for a file that also extrudes on T4+ (outside the U1's T0–T3),
+and real Snapmaker Orca marker order from a U1 owner's file: duplicate layer markers
+(`;LAYER_CHANGE` + `;BEFORE/AFTER_LAYER_CHANGE`) count once, Klipper `M83` relative E
+survives `G90` toolchange blocks, and `; WIPE_TOWER_START/END` bounds the prime tower.
 
 ## Honest limits
 
@@ -80,7 +83,10 @@ the UI verdict never claiming success for a file that also extrudes on T4+ (outs
   bundled demo files. The bundled demos are **synthetic planner fixtures, not printable slices**
   (extrusion geometry is not realistic) — validate on a small file you sliced yourself. If you own a U1, a validation print of the exported pause G-code is the single
   most valuable contribution — please report the result.
-- Gram figures are exact for the extrusion the slicer commanded; real consumption also depends on
+- On one real Snapmaker Orca file from a U1 owner (Dec 2026), per-tool filament totals still came
+  out ~2.7% below the slicer's footer figures after the layer-count fix — not yet explained, and
+  the owner has been asked to retest. Until that gap closes, enter remaining grams a few percent
+  low so relays pause early rather than late. Real consumption also depends on
   your purge/prime settings already being in the file (they are, if you sliced with them).
   Layer numbers are 1-based, matching slicer previews; a relay pauses before the layer in
   which the spool would run dry, so a few tenths of a gram may remain on the old spool.
