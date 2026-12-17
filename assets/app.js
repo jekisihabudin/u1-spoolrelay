@@ -4,6 +4,23 @@ import {
 } from "./core.js";
 
 const TOOL_COLORS = ["#38bdf8", "#fb923c", "#2dd4bf", "#e7e5e4"];
+// Kuzuri polish: T0–T3 indicators use the filament hex from the file
+// (e.g. #FFFFFF white, #FEC600 yellow, #000000 black), not fixed
+// blue/orange/teal/white. Non-hex colour names keep the fallback.
+function toolColor(head) {
+  const c = String(head?.color || "").trim();
+  const m = c.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (!m) return TOOL_COLORS[head?.tool] || "#9db0d4";
+  const hex = m[1].length === 3 ? [...m[1]].map((x) => x + x).join("") : m[1];
+  return "#" + hex.toUpperCase();
+}
+function tagTextColor(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  const lin = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+  const lum = 0.2126 * lin(n >> 16) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255);
+  // Pick whichever of dark/white text contrasts more (WCAG).
+  return (lum + 0.05) / 0.055 > 1.05 / (lum + 0.05) ? "#0b1220" : "#ffffff";
+}
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -82,7 +99,7 @@ function materialOptions(selected) {
 function renderHeads() {
   $("heads").innerHTML = state.heads.map((h) => `
     <div class="head-row">
-      <div class="head-tag t${h.tool}">T${h.tool}</div>
+      <div class="head-tag" data-tag="${h.tool}" style="background:${toolColor(h)};color:${tagTextColor(toolColor(h))}">T${h.tool}</div>
       <div class="mini-grid">
         <label>Colour<input data-head="${h.tool}" data-field="color" value="${esc(h.color)}"></label>
         <label>Material<select data-head="${h.tool}" data-field="material">${materialOptions(h.material)}</select></label>
@@ -94,6 +111,10 @@ function renderHeads() {
       const h = state.heads[Number(el.dataset.head)];
       const f = el.dataset.field;
       h[f] = f === "remainingGrams" ? Math.max(0, Number(el.value) || 0) : el.value;
+      if (f === "color") {
+        const tag = document.querySelector(`[data-tag="${h.tool}"]`);
+        if (tag) { tag.style.background = toolColor(h); tag.style.color = tagTextColor(toolColor(h)); }
+      }
       update();
     });
   });
@@ -167,9 +188,11 @@ function chartSvg(heads, plan) {
     if (h.needGrams <= 0.05) continue;
     const pts = h.curve.filter((_, i) => i % 2 === 0 || i === h.curve.length - 1)
       .map((p) => `${x(p.layer).toFixed(1)},${y(p.grams).toFixed(1)}`).join(" ");
-    svg += `<polyline points="${pts}" fill="none" stroke="${TOOL_COLORS[h.tool]}" stroke-width="2.4"/>`;
+    svg += `<polyline points="${pts}" fill="none" stroke="#e8eefc" stroke-opacity=".45" stroke-width="4.6"/>` +
+      `<polyline points="${pts}" fill="none" stroke="${toolColor(h)}" stroke-width="2.4"/>`;
     if (h.remainingGrams < h.needGrams) {
-      svg += `<line x1="${padL}" x2="${W - padR}" y1="${y(h.remainingGrams)}" y2="${y(h.remainingGrams)}" stroke="${TOOL_COLORS[h.tool]}" stroke-dasharray="5 5" opacity=".65"/>`;
+      svg += `<line x1="${padL}" x2="${W - padR}" y1="${y(h.remainingGrams)}" y2="${y(h.remainingGrams)}" stroke="#e8eefc" stroke-opacity=".45" stroke-width="3.4" stroke-dasharray="5 5"/>` +
+        `<line x1="${padL}" x2="${W - padR}" y1="${y(h.remainingGrams)}" y2="${y(h.remainingGrams)}" stroke="${toolColor(h)}" stroke-dasharray="5 5" opacity=".9"/>`;
     }
   }
   for (const p of plan.pauses) {
@@ -243,21 +266,21 @@ function update() {
       : hp.deficitGrams <= 0 ? `✅ Covers it · ${hp.leftoverGrams.toFixed(0)} g left after`
       : hp.uncoveredGrams > 0.05 ? `⛔ Runs dry during layer ${hp.firstRunout?.layer ?? "?"} · ${hp.uncoveredGrams.toFixed(1)} g short`
       : `🔁 Runs dry during layer ${hp.firstRunout?.layer ?? "?"} · relay pauses before it`;
-    return `<div class="card"><h4><span class="dot" style="background:${TOOL_COLORS[hp.tool]}"></span>T${hp.tool} · ${esc(h.color)}</h4>
-      <div class="bar"><i style="width:${loadedPct}%;background:${TOOL_COLORS[hp.tool]}"></i><i style="width:${sparePct}%;background:#f59e0b"></i></div>
+    return `<div class="card"><h4><span class="dot" style="background:${toolColor(h)}"></span>T${hp.tool} · ${esc(h.color)}</h4>
+      <div class="bar"><i style="width:${loadedPct}%;background:${toolColor(h)}"></i><i style="width:${sparePct}%;background:#f59e0b"></i></div>
       <p>Needs <b>${hp.needGrams.toFixed(1)} g</b> · loaded <b>${hp.remainingGrams.toFixed(0)} g</b>${hp.suppliedGrams ? ` · spares <b>+${hp.suppliedGrams.toFixed(0)} g</b>` : ""}</p>
       <p>${status}</p></div>`;
   }).join("") + `</div>`;
 
   $("chart").innerHTML = chartSvg(heads, plan);
   $("legend").innerHTML = heads.filter((h) => h.needGrams > 0.05).map((h) =>
-    `<span><span class="dot" style="background:${TOOL_COLORS[h.tool]}"></span>T${h.tool} ${esc(h.color)} (${h.needGrams.toFixed(1)} g)</span>`).join("") +
+    `<span><span class="dot" style="background:${toolColor(h)}"></span>T${h.tool} ${esc(h.color)} (${h.needGrams.toFixed(1)} g)</span>`).join("") +
     (plan.pauses.length ? `<span><span class="dot" style="background:#f59e0b"></span>relay pause</span>` : "");
 
   $("pause-table").innerHTML = plan.pauses.length
     ? `<table><thead><tr><th>#</th><th>When</th><th>Head</th><th>Load this spool</th><th>Consumed by then</th></tr></thead><tbody>` +
       plan.pauses.map((p, i) => `<tr><td>${i + 1}</td><td>Before layer <b>${p.layer}</b> · ~${formatDuration(p.timeSec)} in</td>
-        <td><span class="dot" style="background:${TOOL_COLORS[p.tool]}"></span>T${p.tool}</td>
+        <td><span class="dot" style="background:${toolColor(heads[p.tool])}"></span>T${p.tool}</td>
         <td>${esc(p.spareLabel)}</td><td>${p.atGrams.toFixed(1)} g</td></tr>`).join("") + `</tbody></table>`
     : `<p class="hint">No pauses required for this job with the current spools.</p>`;
 

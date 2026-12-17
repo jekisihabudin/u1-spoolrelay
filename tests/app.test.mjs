@@ -47,3 +47,48 @@ test("file extruding only on T4+ is not reported as 'no extrusion'", async () =>
   assert.match(v.innerHTML, /only on T4/);
   assert.doesNotMatch(v.innerHTML, /No extrusion found/);
 });
+
+test("T0-T3 indicators use filament hex colours from the file (Kuzuri)", async () => {
+  await load("kuzuri.gcode", [
+    "; filament_colour = #FFFFFF;#FEC600;#000000;#00C1AE",
+    "; filament_type = PLA;PLA;PLA;PLA",
+    "M83", ";LAYER_CHANGE",
+    "T0", "G1 X10 Y10 E100 F1800",
+    "T1", "G1 X20 Y10 E100 F1800",
+    "T2", "G1 X30 Y10 E100 F1800",
+    ";LAYER_CHANGE", "T0", "G1 X10 Y20 E100 F1800",
+  ].join("\n"));
+  const cards = el("head-cards").innerHTML;
+  const legend = el("legend").innerHTML;
+  const chart = el("chart").innerHTML;
+  const heads = el("heads").innerHTML;
+  for (const hex of ["#FFFFFF", "#FEC600", "#000000"]) {
+    assert.match(cards, new RegExp(hex));
+    assert.match(legend, new RegExp(hex));
+    assert.match(chart, new RegExp(`stroke="${hex}"`));
+    assert.match(heads, new RegExp(`background:${hex}`));
+  }
+  // Fixed blue/orange/teal defaults must not paint these heads.
+  assert.doesNotMatch(cards, /#38bdf8|#fb923c|#2dd4bf/);
+  // White tag gets dark text, black tag gets white text.
+  assert.match(heads, /background:#FFFFFF;color:#0b1220/);
+  assert.match(heads, /background:#000000;color:#ffffff/);
+});
+
+test("black filament stays visible: dashed halo, teal card, legend backgrounds", async () => {
+  // T2 black needs far more than loaded -> dashed remaining line + pause.
+  await load("kuzuri2.gcode", [
+    "; filament_colour = #FFFFFF;#FEC600;#000000;#00C1AE",
+    "; filament_type = PLA;PLA;PLA;PLA",
+    "; filament used [g] = 1.41, 0.85, 500, 0",
+    "M83", ";LAYER_CHANGE",
+    "T0", "G1 X10 Y10 E100 F1800",
+    "T2", "G1 X30 Y10 E100 F1800",
+    ";LAYER_CHANGE", "T2", "G1 X30 Y20 E100 F1800",
+  ].join("\n"));
+  assert.match(el("chart").innerHTML, /stroke="#e8eefc"[^>]*stroke-dasharray/);
+  assert.match(el("chart").innerHTML, /stroke="#000000" stroke-dasharray/);
+  assert.match(el("head-cards").innerHTML, /background:#00C1AE/);
+  assert.match(el("legend").innerHTML, /background:#000000/);
+  assert.doesNotMatch(el("legend").innerHTML, /#38bdf8|#fb923c|#2dd4bf/);
+});
