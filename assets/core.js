@@ -67,8 +67,13 @@ function parseParams(code) {
 /**
  * Parse multi-tool G-code (OrcaSlicer / Snapmaker Orca / PrusaSlicer style).
  *
- * Tracks net extrusion per toolhead. Retraction/deretraction cancel out in the
- * net figure, which is what a spool actually loses. Both absolute (M82) and
+ * Tracks net extrusion per toolhead and reports its peak: retraction/
+ * deretraction pairs cancel in the net figure, but a park retract that is
+ * never deretracted (Snapmaker Orca ends a tool's stint with wipe E-0.3 +
+ * E-9.7) must not hand filament back to the spool — it stays in the head's
+ * path, so the spool had to supply the peak draw. On a real 5-colour U1
+ * file the peak matched the slicer footer mm exactly for T1–T4, where the
+ * final net read 10 mm low per parked tool. Both absolute (M82) and
  * relative (M83) extrusion are supported, including G92 E resets and
  * per-tool E positions.
  *
@@ -77,9 +82,9 @@ function parseParams(code) {
  */
 export function parseGcode(text) {
   const lines = text.split(/\r?\n/);
-  const tools = new Map(); // tool -> { netMm, ePos, changes, tempC }
+  const tools = new Map(); // tool -> { netMm, peakMm, ePos, changes, tempC }
   const toolState = (t) => {
-    if (!tools.has(t)) tools.set(t, { netMm: 0, ePos: 0, changes: 0, tempC: null });
+    if (!tools.has(t)) tools.set(t, { netMm: 0, peakMm: 0, ePos: 0, changes: 0, tempC: null });
     return tools.get(t);
   };
 
@@ -142,7 +147,9 @@ export function parseGcode(text) {
 
   const snapshotLayer = (lineNo, end = false) => {
     const cumMm = {};
-    for (const [t, s] of tools) cumMm[t] = s.netMm;
+    // Peak draw so far, not current net: consumption never goes
+    // backwards when a head parks with a long retract.
+    for (const [t, s] of tools) cumMm[t] = s.peakMm;
     layers.push({ index: layerIndex, z: pos.z, line: lineNo, timeSec, cumMm, ...(end ? { end: true } : { start: true }) });
   };
 
@@ -172,7 +179,9 @@ export function parseGcode(text) {
     if (dist === 0 && actual !== 0) timeSec += (Math.abs(actual) / (feedMmMin * speedFactor)) * 60;
     if (actual > 0 && (dist > 0 || !hasPrimaryLayerMarker)) extrudedSinceLayerMarker = true; // E-only deretract between duplicate markers must not re-arm
     notePreLayerExtrusion(lineNo, actual);
-    toolState(currentTool).netMm += actual;
+    const st = toolState(currentTool);
+    st.netMm += actual;
+    if (st.netMm > st.peakMm) st.peakMm = st.netMm;
     // E-only retract/unretract pairs straddle the tower boundary:
     // counting the unretract inside credited ~10 mm of phantom
     // tower filament per toolchange. Tower filament is laid down
@@ -462,7 +471,7 @@ export function parseGcode(text) {
   const toolList = [...tools.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([tool, s]) => {
-      const filamentMm = Math.max(0, s.netMm);
+      const filamentMm = Math.max(0, s.peakMm);
       const sg = Number.isFinite(slicerGrams[tool]) ? slicerGrams[tool] : null;
       return {
         tool, filamentMm, changes: s.changes, tempC: s.tempC,

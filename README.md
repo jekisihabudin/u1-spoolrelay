@@ -59,7 +59,7 @@ T1 and T3 both run dry, and a 2-colour coaster), and the same files live in
 ## Tests
 
 ```bash
-npm test             # 61 tests, node:test, zero dependencies
+npm test             # 63 tests, node:test, zero dependencies
 ```
 
 Covered: parser totals vs. the slicer metadata trailer, retraction cancellation, absolute-E/G92
@@ -85,9 +85,12 @@ survives `G90` toolchange blocks, and `; WIPE_TOWER_START/END` bounds the prime 
   most valuable contribution — please report the result.
 - Colours, material types and densities are read from the file's settings block, and gram totals
   prefer the slicer's own footer figures (curve scaled to end exactly there); a filament listed
-  at 0 g is marked unused and excluded from the relay plan. On one real Snapmaker Orca file from
-  a U1 owner (Dec 2026) the parsed extrusion length still came out ~2.9% below the slicer's
-  footer mm, so the curve *shape* may run slightly early even though totals now match.
+  at 0 g is marked unused and excluded from the relay plan. Consumption is each head's peak net
+  draw, so the park retract Snapmaker Orca ends a tool's stint with (wipe E-0.3 + E-9.7, never
+  deretracted) is not handed back to the spool: on a real 5-colour U1 file from a U1 owner
+  (Dec 2026) parsed length then matched the slicer footer mm exactly for T1–T4, with T0 2 mm
+  (0.45%) under — the start G-code's E-2 after its pre-extrude macro, which the footer scaling
+  absorbs.
 - Tool numbers are as sliced: Snapmaker Orca / the touchscreen may remap filaments to different
   physical heads (Fluidd reportedly does not, and T4+ there prints from head 1) — the planner
   warns about this; verify the mapping before printing. Real consumption also depends on

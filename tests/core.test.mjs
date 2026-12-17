@@ -792,3 +792,30 @@ test("5-colour file: T4 parsed, warned, not planned as a U1 head", async () => {
   assert.equal(p.tools[4].used, true);
   assert.ok(filamentWarnings(p).some((w) => /T4/.test(w) && /head 1/.test(w)));
 });
+
+test("park retract never deretracted still counts against the spool (Kuzuri 5-colour)", () => {
+  // Snapmaker Orca ends a tool's stint with wipe E-0.3 + park E-9.7.
+  // Final net read 10 mm under the slicer footer per parked tool
+  // (real 5-colour file: T1 net 160.90 vs footer 170.90 mm); the peak
+  // net draw matched the footer exactly. The last tool's end retract
+  // (E-0.3 + E-1.2) is likewise not handed back.
+  const g = ["M83", ";LAYER_CHANGE", "T0", "G1 X10 E100",
+    "G1 X12 E-0.3", "G1 E-9.7", "T1", "G1 X20 E50",
+    ";LAYER_CHANGE", "G1 X22 E-0.3", "G1 E-1.2"].join("\n");
+  const p = parseGcode(g);
+  assert.equal(p.tools[0].filamentMm, 100);
+  assert.equal(p.tools[1].filamentMm, 50);
+  // Curve is monotonic and ends at the peak, not the parked net.
+  const curve = consumptionCurve(p, 0, "PLA");
+  assert.ok(curve.every((c, i) => i === 0 || c.grams >= curve[i - 1].grams));
+  assert.ok(Math.abs(curve.at(-1).grams - mmToGrams(100)) < 1e-9);
+});
+
+test("tool returning after a park retract only draws past its old peak", () => {
+  // Deretracting the parked 10 mm repays retract debt; it is not new
+  // spool draw. Gross-positive counting would read 115 mm here.
+  const g = ["M83", ";LAYER_CHANGE", "T0", "G1 X10 E100", "G1 E-10",
+    "T1", "G1 X20 E5", "T0", "G1 E10", "G1 X30 E5"].join("\n");
+  const p = parseGcode(g);
+  assert.equal(p.tools.find((t) => t.tool === 0).filamentMm, 105);
+});
