@@ -879,3 +879,58 @@ test("firmware purge: tiny spare never moves pauses backward; bad option falls b
   assert.equal(plan.totalPauses, 1);
   assert.equal(planRelay(heads, [], { purgeMmPerSwap: NaN }).purgeMmPerSwap, FIRMWARE_PURGE_MM_PER_SWAP);
 });
+
+test("Kuzuri: slicer footer total + prime tower grams are parsed", () => {
+  // Displayed 2.4 g / prime 1.2 g vs slicer 2.87 g / 2.25 g: the
+  // footer figures must be available so the UI can show them.
+  const g = ["M83", ";LAYER_CHANGE", "T0", "G1 X10 E100",
+    "; filament used [g] = 1.41, 0.85, 0.28, 0.00, 0.33",
+    "; total filament used [g] = 2.87",
+    "; prime tower filament used [g] = 2.25"].join("\n");
+  const p = parseGcode(g);
+  assert.equal(p.slicerTotalGrams, 2.87);
+  assert.equal(p.slicerPrimeTowerGrams, 2.25);
+  const list = parseGcode(g.replace("= 2.25", "= 1.00, 1.25"));
+  assert.equal(list.slicerPrimeTowerGrams, 2.25);
+  assert.equal(parseGcode("M83\n;LAYER_CHANGE\nG1 X10 E5").slicerTotalGrams, null);
+});
+
+test("Kuzuri: M25 is not written into exported G-code", () => {
+  const out = insertPauses("G1 X1\nG1 X2",
+    [{ tool: 1, spareLabel: "spare", layer: 1, line: 1 }], { command: "M25" });
+  assert.ok(!/^M25$/m.test(out));
+  assert.ok(/^PAUSE$/m.test(out));
+});
+
+test("head picker: physical head rides plan events and exported pause", () => {
+  const curve = [0, 50, 100].map((grams, i) => ({ layer: i + 1, line: i * 10, timeSec: i * 60, grams }));
+  const heads = [{ tool: 1, physicalHead: 3, needGrams: 100, remainingGrams: 10, material: "PLA", color: "Red", tempC: 210, curve }];
+  const plan = planRelay(heads, [{ id: "s", label: "Red spare", grams: 200, material: "PLA", color: "Red", tempC: 210 }]);
+  assert.equal(plan.pauses[0].physicalHead, 3);
+  assert.equal(plan.headPlans[0].physicalHead, 3);
+  const out = insertPauses("G1 X1\nG1 X2", plan.pauses);
+  assert.match(out, /Load spare spool "Red spare" on Head 3 \(T1\)/);
+  assert.match(out, /M117 Relay Head 3: load Red spare/);
+  // Identity default and bogus picker values fall back safely.
+  const plain = planRelay([{ ...heads[0], physicalHead: 99 }],
+    [{ id: "s", label: "x", grams: 200, material: "PLA", color: "Red", tempC: 210 }]);
+  assert.equal(plain.pauses[0].physicalHead, 2);
+});
+
+test("Kuzuri: CP TOOLCHANGE prime counts toward prime tower", () => {
+  // Snorca primes inside CP TOOLCHANGE segments; missing them read
+  // 1.2 g vs the slicer's 2.25 g. E-only -2/+2 inside must not count.
+  const g = ["M83", ";LAYER_CHANGE", "T1",
+    "; CP TOOLCHANGE START", "G1 E-2", "G1 E2", "G1 X10 Y10 E20",
+    ";TYPE:Custom", "G1 X20 Y10 E5",
+    "; CP TOOLCHANGE END", ";TYPE:Outer wall", "G1 X30 Y10 E10"].join("\n");
+  const p = parseGcode(g);
+  assert.equal(p.primeTowerMm, 25);
+  // WIPE_END inside a CP segment must not kill CP prime, and a
+  // TYPE: non-tower inside WIPE must not kill wipe prime.
+  const nested = ["M83", ";LAYER_CHANGE",
+    "; WIPE_TOWER_START", "G1 X10 E10", ";TYPE:Custom", "G1 X20 E10",
+    "; CP TOOLCHANGE START", "; WIPE_TOWER_END", "G1 X30 E10",
+    "; CP TOOLCHANGE END", "G1 X40 E10"].join("\n");
+  assert.equal(parseGcode(nested).primeTowerMm, 30);
+});

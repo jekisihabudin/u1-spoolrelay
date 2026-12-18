@@ -138,7 +138,13 @@ export function parseGcode(text) {
   let layerIndex = 0;
   const hasPrimaryLayerMarker = lines.some((l) =>
     /^\s*;\s*(?:LAYER_CHANGE|CHANGE_LAYER)(?![_A-Z])/i.test(l));
-  let inPrimeTower = false;
+  // Prime-tower segment flags, one per marker system (Kuzuri,
+  // 18 Dec: prime read 1.2 g vs slicer 2.25 g — the per-toolchange
+  // prime lives in CP TOOLCHANGE segments the parser did not know,
+  // and one shared boolean let a TYPE: marker inside a WIPE/CP
+  // segment switch the whole tower off). OR of the three.
+  const towerFlags = { wipe: false, cp: false, type: false };
+  const inPrimeTower = () => towerFlags.wipe || towerFlags.cp || towerFlags.type;
   let primeTowerMm = 0;
   const primeTowerMmByTool = {};
   const layers = []; // { index, z, line, timeSec, cumMm: {tool: mm} }
@@ -194,7 +200,7 @@ export function parseGcode(text) {
     // counting the unretract inside credited ~10 mm of phantom
     // tower filament per toolchange. Tower filament is laid down
     // on XY moves; E-only moves are retract debt, not tower.
-    if (inPrimeTower && actual !== 0 && dist > 0) {
+    if (inPrimeTower() && actual !== 0 && dist > 0) {
       primeTowerMm += actual;
       primeTowerMmByTool[currentTool] = (primeTowerMmByTool[currentTool] || 0) + actual;
     }
@@ -268,27 +274,37 @@ export function parseGcode(text) {
         extrudedSinceLayerMarker = false;
         layerIndex++;
         // A new layer's segment type is unknown until its TYPE/FEATURE
-        // marker: leaving the prime-tower flag set charged the next
+        // marker: leaving the TYPE tower flag set charged the next
         // layer's first extrusion to the tower when a slicer emitted
-        // no segment marker for it.
-        inPrimeTower = false;
+        // no segment marker for it. START/END segment systems
+        // (WIPE/CP) trust their own END markers instead.
+        towerFlags.type = false;
         snapshotLayer(i);
       } else if (lc.startsWith("WIPE_TOWER_START") || lc.startsWith("CP EMPTY GRID START")) {
         // Snapmaker Orca marks tower segments with WIPE_TOWER_START/END
         // (and CP EMPTY GRID for sparse-layer upkeep) instead of, or as
         // well as, TYPE:Prime tower.
-        inPrimeTower = true;
+        towerFlags.wipe = true;
       } else if (lc.startsWith("WIPE_TOWER_END") || lc.startsWith("CP EMPTY GRID END")) {
-        inPrimeTower = false;
+        towerFlags.wipe = false;
+      } else if (lc.startsWith("CP TOOLCHANGE START")) {
+        // Snorca primes the incoming filament inside CP TOOLCHANGE
+        // segments (~prime_volume per change); missing these read
+        // prime tower 1.2 g where the slicer says 2.25 g (Kuzuri).
+        towerFlags.cp = true;
+      } else if (lc.startsWith("CP TOOLCHANGE END")) {
+        towerFlags.cp = false;
       } else if (/^(?:TYPE|FEATURE):/.test(lc)) {
         // Prusa marks segments ";TYPE:Prime tower"; Orca/Bambu use
         // "; FEATURE: Prime tower" for the same thing. Reading only
-        // TYPE: reported 0 g prime tower for real Orca slices.
-        inPrimeTower = lc.includes("TOWER");
+        // TYPE: reported 0 g prime tower for real Orca slices. This
+        // only drives the TYPE flag: a TYPE:Custom inside a WIPE/CP
+        // segment must not switch that segment's tower off.
+        towerFlags.type = lc.includes("TOWER");
       }
       // slicer metadata, e.g. "; filament used [g] = 12.3, 4.5"
       const meta = comment.match(/^([a-z_ ]+\[[a-z]+\]|[a-z_]+)\s*=\s*(.+)$/i);
-      if (meta && /filament|total|estimated|extruder_colour/i.test(meta[1])) {
+      if (meta && /filament|total|estimated|extruder_colour|prime|wipe/i.test(meta[1])) {
         metadata[meta[1].trim().toLowerCase()] = meta[2].trim();
       }
     }
@@ -492,12 +508,35 @@ export function parseGcode(text) {
       };
     });
 
+  // Slicer-reported totals win over our parsed sums where the footer
+  // carries them (Kuzuri, 18 Dec: displayed total 2.4 g vs slicer
+  // 2.87 g — the T4+ filament was excluded from the T0–T3 sum, and
+  // prime tower read 1.2 g vs the slicer's 2.25 g). Values may be a
+  // single number or a per-filament list; sum either form.
+  const metaGrams = (keys) => {
+    for (const k of keys) {
+      if (metadata[k] === undefined) continue;
+      const vals = splitList(metadata[k], ",").map(Number).filter(Number.isFinite);
+      if (vals.length) return vals.reduce((s, v) => s + v, 0);
+    }
+    return null;
+  };
+  const slicerTotalGrams = metaGrams(["total filament used [g]"]);
+  const slicerPrimeTowerGrams = metaGrams([
+    "prime tower filament used [g]", "wipe tower filament used [g]",
+    "filament used for prime tower [g]", "filament used for wipe tower [g]",
+    "prime tower used [g]", "wipe tower used [g]",
+    "total prime tower filament used [g]", "total wipe tower filament used [g]",
+  ]);
+
   return {
     lines: lines.length,
     moves,
     toolchanges,
     layerCount: layerIndex,
     timeSec,
+    slicerTotalGrams,
+    slicerPrimeTowerGrams,
     primeTowerMm: Math.max(0, primeTowerMm),
     primeTowerMmByTool: Object.fromEntries(
       Object.entries(primeTowerMmByTool).map(([t, mm]) => [t, Math.max(0, mm)])
@@ -531,7 +570,7 @@ export function filamentWarnings(parsed) {
   const warnings = [];
   const used = (parsed.tools || []).filter((t) => t.used);
   if (used.length) warnings.push(
-    "Tool numbers are as sliced: Snapmaker Orca / the touchscreen may remap filaments to different physical heads — verify the mapping before printing (Fluidd reportedly does not remap).");
+    "Tool numbers are as sliced, and T is not necessarily the physical head: Snapmaker Orca / the touchscreen may remap filaments to different heads (Fluidd reportedly does not remap). Set each filament's physical head with the head picker and verify the mapping before printing.");
   const extra = used.filter((t) => t.tool > 3);
   if (extra.length) warnings.push(
     `This file uses ${extra.map((t) => "T" + t.tool).join(", ")} beyond the U1's four heads; via Fluidd, T4+ reportedly prints from head 1. SpoolRelay does not plan those heads.`);
@@ -706,6 +745,11 @@ export function planRelay(heads, spares, options = {}) {
       if (!at) break; // already covered; spare never loaded
       const event = {
         tool: h.tool,
+        // T ≠ physical head on the U1 (Snorca/touchscreen remap):
+        // carry the user-picked head so every label/export names the
+        // head to actually load. Default identity T0→Head 1 … T3→Head 4.
+        physicalHead: Number.isInteger(h.physicalHead) && h.physicalHead >= 1 && h.physicalHead <= 4
+          ? h.physicalHead : (h.tool >= 0 && h.tool <= 3 ? h.tool + 1 : null),
         spareId: spare.id,
         spareLabel: spare.label,
         layer: at.layer,
@@ -875,6 +919,8 @@ export function planRelay(heads, spares, options = {}) {
     pauses.push(...sim.events);
     return {
       tool: h.tool,
+      physicalHead: Number.isInteger(h.physicalHead) && h.physicalHead >= 1 && h.physicalHead <= 4
+        ? h.physicalHead : (h.tool >= 0 && h.tool <= 3 ? h.tool + 1 : null),
       needGrams: needs[i],
       remainingGrams: remainings[i],
       deficitGrams: deficits[i],
@@ -900,7 +946,7 @@ export function planRelay(heads, spares, options = {}) {
   for (const hp of headPlans) {
     if (hp.uncoveredGrams > 0.05) {
       warnings.push(
-        `T${hp.tool} still runs out: ${hp.uncoveredGrams.toFixed(1)} g short after all compatible spares.`
+        `${hp.physicalHead ? "Head " + hp.physicalHead + " (T" + hp.tool + ")" : "T" + hp.tool} still runs out: ${hp.uncoveredGrams.toFixed(1)} g short after all compatible spares.`
       );
     }
   }
@@ -937,7 +983,10 @@ export function insertPauses(text, pauses, { command = "PAUSE" } = {}) {
   // Only known pause commands may be written into exported G-code, and
   // spool labels are flattened so a label can never inject extra lines
   // or comment-out the M117 prompt.
-  const safeCommand = ["PAUSE", "M600", "M25"].includes(command) ? command : "PAUSE";
+  // M25 is deliberately NOT offered: a U1 owner (Kuzuri, 18 Dec)
+  // reports it is not safe on the U1. Anything unlisted falls back
+  // to Klipper PAUSE rather than writing an unvetted command.
+  const safeCommand = ["PAUSE", "M600"].includes(command) ? command : "PAUSE";
   const cleanLabel = (label) => String(label ?? "spare spool").replace(/[\r\n;]+/g, " ").replace(/\s+/g, " ").trim() || "spare spool";
   const byLine = new Map();
   for (const p of pauses) {
@@ -958,10 +1007,15 @@ export function insertPauses(text, pauses, { command = "PAUSE" } = {}) {
     if (byLine.has(i)) {
       for (const p of byLine.get(i)) {
         const label = cleanLabel(p.spareLabel);
+        // Physical head (user-picked, T may be remapped) is what the
+        // operator must load; only a plain 1–4 integer is written.
+        const head = Number.isInteger(p.physicalHead) && p.physicalHead >= 1 && p.physicalHead <= 4
+          ? p.physicalHead : null;
+        const where = head ? `Head ${head} (T${p.tool})` : `toolhead T${p.tool}`;
         out.push(
           `; --- U1 SpoolRelay: T${p.tool} spool relay before layer ${p.layer} ---`,
-          `; Load spare spool "${label}" on toolhead T${p.tool}, then resume.`,
-          `M117 Relay T${p.tool}: load ${label}`.slice(0, 60),
+          `; Load spare spool "${label}" on ${where}, then resume.`,
+          `M117 Relay ${head ? "Head " + head : "T" + p.tool}: load ${label}`.slice(0, 60),
           safeCommand,
           `; --- end SpoolRelay pause ---`
         );

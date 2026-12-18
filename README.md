@@ -33,7 +33,7 @@ and turns leftover spools from a liability into a plan.
    Each relay swap also reserves an estimated firmware purge of ~180 mm of the new spool
    (~0.54 g PLA, owner-reported — see Honest limits), so a spare that only just covers the
    deficit on paper is not called feasible.
-4. **Exports** pause-ready G-code (`PAUSE` / `M600` / `M25`, your choice) with an `M117` prompt
+4. **Exports** pause-ready G-code (`PAUSE` / `M600`, your choice; `M25` is not offered — a U1 owner reports it is not safe on the U1) with an `M117` prompt
    naming the spool to load, inserted *before* the layer in which capacity runs out — never
    mid-extrusion — plus a Markdown job sheet.
 
@@ -64,7 +64,7 @@ T1 and T3 both run dry, and a 2-colour coaster), and the same files live in
 ## Tests
 
 ```bash
-npm test             # 68 tests, node:test, zero dependencies
+npm test             # 74 tests, node:test, zero dependencies
 ```
 
 Covered: parser totals vs. the slicer metadata trailer, retraction cancellation, absolute-E/G92
@@ -96,9 +96,12 @@ survives `G90` toolchange blocks, and `; WIPE_TOWER_START/END` bounds the prime 
   (Dec 2026) parsed length then matched the slicer footer mm exactly for T1–T4, with T0 2 mm
   (0.45%) under — the start G-code's E-2 after its pre-extrude macro, which the footer scaling
   absorbs.
-- Tool numbers are as sliced: Snapmaker Orca / the touchscreen may remap filaments to different
-  physical heads (Fluidd reportedly does not, and T4+ there prints from head 1) — the planner
-  warns about this; verify the mapping before printing. Real consumption also depends on
+- Tool numbers are as sliced and T is not necessarily the physical head: Snapmaker Orca / the
+  touchscreen may remap filaments to different physical heads (Fluidd reportedly does not, and
+  T4+ there prints from head 1). Set each filament's physical head with the head picker — pause
+  labels, the job sheet and exported G-code then name that head — and verify the mapping before
+  printing. Displayed filament total is the whole job (slicer footer total when present, T4+
+  included), not just the planned T0–T3 sum. Real consumption also depends on
   your purge/prime settings already being in the file (they are, if you sliced with them).
   Layer numbers are 1-based, matching slicer previews; a relay pauses before the layer in
   which the spool would run dry, so a few tenths of a gram may remain on the old spool.
@@ -106,7 +109,10 @@ survives `G90` toolchange blocks, and `; WIPE_TOWER_START/END` bounds the prime 
   planning guide, not a promise.
 - The ~180 mm/swap firmware-purge allowance (110 + 30 + 20 + 20 mm) is an estimate reported
   by one U1 owner, not measured by us on hardware; your firmware/profile may purge more or
-  less. It is charged by filament length, so denser materials reserve more grams.
+  less. The whole allowance is charged to the incoming spool (including the ~30 mm unload
+  portion), which errs conservative. It is charged by filament length, so denser materials
+  reserve more grams. Clearing the purge field in the UI restores this estimate; only an
+  explicit 0 disables it.
 - Weigh your spools. The plan is only as good as the remaining-grams numbers you enter; leave a
   few grams of margin on overnight jobs.
 

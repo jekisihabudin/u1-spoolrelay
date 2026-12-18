@@ -41,7 +41,7 @@
   <div class="grid">
     <section class="panel controls" aria-label="Spool setup">
       <h2>1 · Spools loaded on the U1</h2>
-      <p class="hint">Remaining grams on each head right now. Weigh the spool and subtract the empty-spool weight, or estimate from the slicer history.</p>
+      <p class="hint">T is not necessarily the physical head — set each filament's physical head with the picker (Snapmaker Orca / touchscreen may remap). Remaining grams = the spool loaded on the picked head for that filament. Weigh the spool and subtract the empty-spool weight, or estimate from the slicer history.</p>
       <div id="heads"></div>
 
       <h2 class="spaced">2 · Spare &amp; leftover spools</h2>
@@ -54,7 +54,6 @@
         <select id="opt-command">
           <option value="PAUSE" selected>PAUSE (Klipper)</option>
           <option value="M600">M600 (filament change)</option>
-          <option value="M25">M25 (pause print)</option>
         </select>
       </label>
       <label class="opt check"><input type="checkbox" id="opt-strict-color"> Require exact colour match for relays</label>
@@ -101,7 +100,7 @@
       <li><strong>Why four heads change everything:</strong> on a single-nozzle AMS machine one spool feeds everything; on the U1 four spools drain in parallel at different rates, so “total filament” hides four independent runout risks.</li>
       <li><strong>Compatibility rules:</strong> same material family (PLA ≠ PETG), nozzle-temperature window within 20 °C, optional exact-colour requirement. Incompatible spares are reported, never silently assigned.</li>
       <li><strong>Verified logic:</strong> the parser/planner core is dependency-free and covered by unit tests (<code>npm test</code>) — including retraction accounting, absolute-E resets, runout interpolation and assignment optimality on known cases.</li>
-      <li><strong>Honest limits:</strong> built and tested without a physical U1, against Snapmaker Orca-style G-code and bundled demo files (synthetic planner fixtures, not printable slices — validate on a small file you sliced yourself). Layer numbers are 1-based; relays pause before the layer that would run dry. Print-time estimates come from feedrates and ignore acceleration. Tool numbers are as sliced — Snapmaker Orca / the touchscreen may remap filaments to different physical heads, so verify the mapping before printing; files with more than four colours (T4+) are parsed and warned about, not planned as U1 heads.</li>
+      <li><strong>Honest limits:</strong> built and tested without a physical U1, against Snapmaker Orca-style G-code and bundled demo files (synthetic planner fixtures, not printable slices — validate on a small file you sliced yourself). Layer numbers are 1-based; relays pause before the layer that would run dry. Print-time estimates come from feedrates and ignore acceleration. Tool numbers are as sliced and T is not necessarily the physical head — set the head picker per filament and verify the mapping before printing (M25 is not offered: a U1 owner reports it is not safe on the U1); files with more than four colours (T4+) are parsed and warned about, not planned as U1 heads.</li>
     </ul>
   </section>
 </main>

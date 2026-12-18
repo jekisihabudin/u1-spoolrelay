@@ -24,15 +24,20 @@ function tagTextColor(hex) {
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
+// T is not necessarily the physical head (Snorca/touchscreen remap):
+// every operator-facing label names the picked head first.
+const headLabel = (tool, physicalHead) =>
+  physicalHead >= 1 && physicalHead <= 4 ? `Head ${physicalHead} (T${tool})` : `T${tool}`;
+
 const state = {
   fileName: "sample-4color-dragon-egg.gcode",
   gcodeText: "",
   parsed: null,
   heads: [
-    { tool: 0, remainingGrams: 260, material: "PLA", color: "Charcoal", tempC: 210 },
-    { tool: 1, remainingGrams: 38, material: "PLA", color: "Sunset Orange", tempC: 215 },
-    { tool: 2, remainingGrams: 90, material: "PLA", color: "Teal", tempC: 210 },
-    { tool: 3, remainingGrams: 14, material: "PLA", color: "Ivory", tempC: 205 },
+    { tool: 0, physicalHead: 1, remainingGrams: 260, material: "PLA", color: "Charcoal", tempC: 210 },
+    { tool: 1, physicalHead: 2, remainingGrams: 38, material: "PLA", color: "Sunset Orange", tempC: 215 },
+    { tool: 2, physicalHead: 3, remainingGrams: 90, material: "PLA", color: "Teal", tempC: 210 },
+    { tool: 3, physicalHead: 4, remainingGrams: 14, material: "PLA", color: "Ivory", tempC: 205 },
   ],
   spares: [
     { id: "s1", label: "Orange leftover", grams: 45, material: "PLA", color: "Sunset Orange", tempC: 215 },
@@ -103,6 +108,7 @@ function renderHeads() {
       <div class="mini-grid">
         <label>Colour<input data-head="${h.tool}" data-field="color" value="${esc(h.color)}"></label>
         <label>Material<select data-head="${h.tool}" data-field="material">${materialOptions(h.material)}</select></label>
+        <label>Physical head<select data-head="${h.tool}" data-field="physicalHead">${[1,2,3,4].map((n) => `<option value="${n}" ${n === h.physicalHead ? "selected" : ""}>Head ${n}</option>`).join("")}</select></label>
       </div>
       <label>Left (g)<input type="number" min="0" step="1" data-head="${h.tool}" data-field="remainingGrams" value="${h.remainingGrams}"></label>
     </div>`).join("");
@@ -110,7 +116,7 @@ function renderHeads() {
     el.addEventListener("input", () => {
       const h = state.heads[Number(el.dataset.head)];
       const f = el.dataset.field;
-      h[f] = f === "remainingGrams" ? Math.max(0, Number(el.value) || 0) : el.value;
+      h[f] = f === "remainingGrams" ? Math.max(0, Number(el.value) || 0) : f === "physicalHead" ? Number(el.value) : el.value;
       if (f === "color") {
         const tag = document.querySelector(`[data-tag="${h.tool}"]`);
         if (tag) { tag.style.background = toolColor(h); tag.style.color = tagTextColor(toolColor(h)); }
@@ -198,7 +204,7 @@ function chartSvg(heads, plan) {
   for (const p of plan.pauses) {
     if (p.layer == null) continue;
     svg += `<circle cx="${x(p.layer)}" cy="${y(p.atGrams)}" r="6" fill="#f59e0b" stroke="#0b1220" stroke-width="2">` +
-      `<title>T${p.tool} relay before layer ${p.layer}: load ${esc(p.spareLabel)}</title></circle>`;
+      `<title>${headLabel(p.tool, p.physicalHead)} relay before layer ${p.layer}: load ${esc(p.spareLabel)}</title></circle>`;
   }
   return svg + "</svg>";
 }
@@ -206,21 +212,37 @@ function chartSvg(heads, plan) {
 function update() {
   if (!state.parsed) return;
   const heads = buildHeads();
-  const plan = planRelay(heads, state.spares, { strictColor: $("opt-strict-color").checked, purgeMmPerSwap: Number($("opt-purge").value) });
+  // Empty purge field (mid-retype) must not read as 0 = no allowance:
+  // pass NaN so the core falls back to the owner-reported estimate.
+  // Only an explicit 0 disables it.
+  const purgeRaw = String($("opt-purge").value ?? "").trim();
+  const plan = planRelay(heads, state.spares, { strictColor: $("opt-strict-color").checked, purgeMmPerSwap: purgeRaw === "" ? NaN : Number(purgeRaw) });
   state.plan = plan;
   state.currentHeads = heads;
   const price = Math.max(0, Number($("opt-price").value) || 0);
   const totalG = heads.reduce((s, h) => s + h.needGrams, 0);
+  // Displayed total must be the whole job, not just planned T0–T3:
+  // Kuzuri's 5-colour file read 2.4 g where the slicer says 2.87 g
+  // because T4 was left out. Prefer the slicer footer total; else
+  // add T4+ grams (slicer grams, or parsed length × density) on top.
+  const extraG = state.parsed.tools.filter((t) => t.tool > 3 && t.used)
+    .reduce((sum, t) => sum + (t.slicerGrams > 0 ? t.slicerGrams
+      : mmToGrams(t.filamentMm, MATERIALS[t.materialType] ? t.materialType : "PLA", t.density)), 0);
+  const displayTotalG = state.parsed.slicerTotalGrams > 0
+    ? state.parsed.slicerTotalGrams : totalG + extraG;
+  const primeG = state.parsed.slicerPrimeTowerGrams > 0
+    ? state.parsed.slicerPrimeTowerGrams
+    : Object.entries(state.parsed.primeTowerMmByTool || {})
+        .reduce((sum, [t, mm]) => sum + mmToGrams(mm, heads[Number(t)]?.material || "PLA", state.parsed.tools.find((x) => x.tool === Number(t))?.density), 0);
 
   $("job-stats").innerHTML = [
     ["File", state.fileName],
     ["Layers", state.parsed.layerCount],
     ["Tool changes", state.parsed.toolchanges],
     ["Est. print time", formatDuration(state.parsed.timeSec)],
-    ["Filament total", `${totalG.toFixed(1)} g${state.parsed.tools.some((t) => t.tool > 3 && t.filamentMm > 0) ? " (T4+ not counted)" : ""}`],
-    ["Prime tower", `${Object.entries(state.parsed.primeTowerMmByTool || {})
-      .reduce((sum, [t, mm]) => sum + mmToGrams(mm, heads[Number(t)]?.material || "PLA", state.parsed.tools.find((x) => x.tool === Number(t))?.density), 0).toFixed(1)} g`],
-    ["Filament cost", price ? `$${(totalG / 1000 * price).toFixed(2)}` : "—"],
+    ["Filament total", `${displayTotalG.toFixed(2)} g${extraG > 0 ? ` (incl. T4+; T0–T3 planned ${totalG.toFixed(2)} g)` : ""}`],
+    ["Prime tower", `${primeG.toFixed(2)} g`],
+    ["Filament cost", price ? `$${(displayTotalG / 1000 * price).toFixed(2)}` : "—"],
   ].map(([k, v]) => `<div class="stat"><b>${esc(v)}</b>${k}</div>`).join("");
 
   const extraTools = state.parsed.tools.filter((t) => t.tool > 3 && t.filamentMm > 0);
@@ -250,7 +272,7 @@ function update() {
     ? `<b>✅ No relays needed.</b> Every loaded spool covers this job with room to spare.`
     : plan.feasible
       ? `<b>✅ This print can finish — with ${plan.totalPauses} planned relay${plan.totalPauses > 1 ? "s" : ""}.</b>
-         First swap: <strong>T${firstPause.tool}</strong> before <strong>layer ${firstPause.layer}</strong>
+         First swap: <strong>${headLabel(firstPause.tool, firstPause.physicalHead)}</strong> before <strong>layer ${firstPause.layer}</strong>
          (~${formatDuration(firstPause.timeSec)} in), load “${esc(firstPause.spareLabel)}”.
          Export the pause-ready G-code below and the printer will ask you at exactly the right layer.`
       : `<b>⚠️ This print cannot finish with the spools listed.</b>
@@ -266,7 +288,7 @@ function update() {
       : hp.deficitGrams <= 0 ? `✅ Covers it · ${hp.leftoverGrams.toFixed(0)} g left after`
       : hp.uncoveredGrams > 0.05 ? `⛔ Runs dry during layer ${hp.firstRunout?.layer ?? "?"} · ${hp.uncoveredGrams.toFixed(1)} g short`
       : `🔁 Runs dry during layer ${hp.firstRunout?.layer ?? "?"} · relay pauses before it`;
-    return `<div class="card"><h4><span class="dot" style="background:${toolColor(h)}"></span>T${hp.tool} · ${esc(h.color)}</h4>
+    return `<div class="card"><h4><span class="dot" style="background:${toolColor(h)}"></span>${headLabel(hp.tool, hp.physicalHead)} · ${esc(h.color)}</h4>
       <div class="bar"><i style="width:${loadedPct}%;background:${toolColor(h)}"></i><i style="width:${sparePct}%;background:#f59e0b"></i></div>
       <p>Needs <b>${hp.needGrams.toFixed(1)} g</b> · loaded <b>${hp.remainingGrams.toFixed(0)} g</b>${hp.suppliedGrams ? ` · spares <b>+${hp.suppliedGrams.toFixed(0)} g net</b>` : ""}</p>
       <p>${status}</p></div>`;
@@ -274,17 +296,28 @@ function update() {
 
   $("chart").innerHTML = chartSvg(heads, plan);
   $("legend").innerHTML = heads.filter((h) => h.needGrams > 0.05).map((h) =>
-    `<span><span class="dot" style="background:${toolColor(h)}"></span>T${h.tool} ${esc(h.color)} (${h.needGrams.toFixed(1)} g)</span>`).join("") +
+    `<span><span class="dot" style="background:${toolColor(h)}"></span>${headLabel(h.tool, h.physicalHead)} ${esc(h.color)} (${h.needGrams.toFixed(1)} g)</span>`).join("") +
     (plan.pauses.length ? `<span><span class="dot" style="background:#f59e0b"></span>relay pause</span>` : "");
 
   $("pause-table").innerHTML = plan.pauses.length
     ? `<table><thead><tr><th>#</th><th>When</th><th>Head</th><th>Load this spool</th><th>Consumed by then</th><th>Est. purge</th></tr></thead><tbody>` +
       plan.pauses.map((p, i) => `<tr><td>${i + 1}</td><td>Before layer <b>${p.layer}</b> · ~${formatDuration(p.timeSec)} in</td>
-        <td><span class="dot" style="background:${toolColor(heads[p.tool])}"></span>T${p.tool}</td>
+        <td><span class="dot" style="background:${toolColor(heads[p.tool])}"></span>${headLabel(p.tool, p.physicalHead)}</td>
         <td>${esc(p.spareLabel)}</td><td>${p.atGrams.toFixed(1)} g</td><td>~${p.purgeGrams.toFixed(2)} g</td></tr>`).join("") + `</tbody></table>`
     : `<p class="hint">No pauses required for this job with the current spools.</p>`;
 
   const allWarnings = [...plan.warnings, ...filamentWarnings(state.parsed)];
+  const picked = heads.filter((h) => h.needGrams > 0.05).map((h) => h.physicalHead);
+  const dupHeads = [...new Set(picked.filter((n, i) => picked.indexOf(n) !== i))];
+  if (dupHeads.length) {
+    allWarnings.push(`Two filaments are picked for the same physical head (${dupHeads.map((n) => "Head " + n).join(", ")}) — check the head picker; only one spool can load on a head.`);
+    // A duplicated head is not a warning-level issue: the plan
+    // cannot be executed as picked, so no green verdict, no export.
+    state.planValid = false;
+    $("verdict").className = "bad";
+    $("verdict").innerHTML = `<b>⚠️ Two filaments are picked for the same physical head (${dupHeads.map((n) => "Head " + n).join(", ")}).</b>
+       Only one spool can load on a head — fix the head picker before trusting or exporting this plan.`;
+  }
   if (extraTools.length) {
     allWarnings.push(`This file also extrudes on ${extraTools.map((t) => "T" + t.tool).join(", ")} — SpoolRelay only plans the U1's T0–T3, so those heads are NOT covered by this plan.`);
   }
@@ -298,6 +331,9 @@ function loadGcode(name, text) {
   state.parsed = parseGcode(text);
   // Colours/materials from the file's settings block, not demo defaults.
   for (const h of state.heads) {
+    // Head mapping is per-file: never carry a previous file's picker
+    // choices silently into the next one.
+    h.physicalHead = h.tool + 1;
     const info = state.parsed.tools.find((t) => t.tool === h.tool);
     if (info?.color) h.color = info.color;
     if (info?.materialType && MATERIALS[info.materialType]) h.material = info.materialType;
@@ -321,12 +357,12 @@ function jobSheet() {
     `# U1 SpoolRelay job sheet`, ``,
     `File: ${state.fileName} · ${state.parsed.layerCount} layers · est. ${formatDuration(state.parsed.timeSec)}`, ``,
     `## Heads`, ``,
-    ...plan.headPlans.map((hp) => `- T${hp.tool} ${heads[hp.tool].color} (${heads[hp.tool].material}): needs ${hp.needGrams.toFixed(1)} g, loaded ${hp.remainingGrams.toFixed(0)} g` +
+    ...plan.headPlans.map((hp) => `- ${headLabel(hp.tool, hp.physicalHead)} ${heads[hp.tool].color} (${heads[hp.tool].material}): needs ${hp.needGrams.toFixed(1)} g, loaded ${hp.remainingGrams.toFixed(0)} g` +
       (hp.assignedSpares.length ? `, relays: ${hp.assignedSpares.map((s) => s.label).join(" → ")}` : "") +
       (hp.uncoveredGrams > 0.05 ? ` — ⚠️ ${hp.uncoveredGrams.toFixed(1)} g SHORT` : "")),
     ``, `## Pause schedule`, ``,
     ...(plan.pauses.length
-      ? plan.pauses.map((p, i) => `${i + 1}. Before layer ${p.layer} (~${formatDuration(p.timeSec)} in): load "${p.spareLabel}" on T${p.tool} (est. firmware purge ~${p.purgeGrams.toFixed(2)} g, owner-reported)`)
+      ? plan.pauses.map((p, i) => `${i + 1}. Before layer ${p.layer} (~${formatDuration(p.timeSec)} in): load "${p.spareLabel}" on ${headLabel(p.tool, p.physicalHead)} (est. firmware purge ~${p.purgeGrams.toFixed(2)} g, owner-reported)`)
       : ["No pauses needed."]),
     ...(state.extraTools?.length
       ? [``, `⚠️ This file also extrudes on ${state.extraTools.map((t) => "T" + t.tool).join(", ")} — outside the U1's T0–T3 and NOT covered by this plan.`]
