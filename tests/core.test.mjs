@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   parseGcode, consumptionCurve, runoutPoint, planRelay, insertPauses,
-  mmToGrams, compatibility, formatDuration,
+  mmToGrams, compatibility, formatDuration, FIRMWARE_PURGE_MM_PER_SWAP,
 } from "../assets/core.js";
 
 const sample4 = readFileSync(new URL("../samples/sample-4color-dragon-egg.gcode", import.meta.url), "utf8");
@@ -87,7 +87,7 @@ test("planner reports infeasible when spares cannot cover the deficit", () => {
     { id: "a", label: "tiny", grams: 20, material: "PLA", color: "Orange", tempC: 210 },
   ]);
   assert.equal(plan.feasible, false);
-  assert.ok(Math.abs(plan.uncoveredGrams - 70) < 1e-9);
+  assert.ok(Math.abs(plan.uncoveredGrams - (70 + mmToGrams(FIRMWARE_PURGE_MM_PER_SWAP))) < 1e-9);
 });
 
 test("strict colour mode rejects mismatched spares", () => {
@@ -232,7 +232,8 @@ test("planner stays fast when every head is short and spares are tiny", () => {
   // the UI on every keystroke. Each head's layers consume 10 g, so a
   // 1 g spare empties inside the first layer it is loaded for and the
   // next relay would pause on the same line: only one 1 g spare per
-  // head can actually be loaded, leaving 4000 - 4 g uncovered.
+  // head can actually be loaded, each losing the firmware purge,
+  // leaving 4000 - 4*(1 - purge) g uncovered.
   const heads = [0, 1, 2, 3].map((tool) => head(tool, 1000, 0));
   const spares = Array.from({ length: 10 }, (_, i) => (
     { id: "s" + i, label: "sp" + i, grams: 1, material: "PLA", color: "Orange", tempC: 210 }));
@@ -240,7 +241,7 @@ test("planner stays fast when every head is short and spares are tiny", () => {
   const plan = planRelay(heads, spares);
   assert.ok(Date.now() - t0 < 1000, "planner must not freeze the UI");
   assert.equal(plan.totalPauses, 4);
-  assert.ok(Math.abs(plan.uncoveredGrams - 3996) < 1e-9);
+  assert.ok(Math.abs(plan.uncoveredGrams - (3996 + 4 * mmToGrams(FIRMWARE_PURGE_MM_PER_SWAP))) < 1e-9);
 });
 
 test("standby temperature does not overwrite the printing temperature", () => {
@@ -470,9 +471,9 @@ test("planner strands the old spool tail: exact-deficit spare is not enough", ()
     { id: "a", label: "exact85", grams: 85, material: "PLA", color: "Red", tempC: 210 },
   ]);
   assert.equal(exact.feasible, false);
-  assert.ok(Math.abs(exact.uncoveredGrams - 5) < 1e-9, exact.uncoveredGrams);
+  assert.ok(Math.abs(exact.uncoveredGrams - (5 + mmToGrams(FIRMWARE_PURGE_MM_PER_SWAP))) < 1e-9, exact.uncoveredGrams);
   const enough = planRelay(heads, [
-    { id: "a", label: "ninety", grams: 90, material: "PLA", color: "Red", tempC: 210 },
+    { id: "a", label: "ninetyone", grams: 91, material: "PLA", color: "Red", tempC: 210 },
   ]);
   assert.equal(enough.feasible, true);
   assert.equal(enough.pauses[0].layer, 2);
@@ -495,7 +496,7 @@ test("two spares pausing on the same line: only the last is ever loaded", () => 
     { id: "b", label: "B60", grams: 60, material: "PLA", color: "Red", tempC: 210 },
   ]);
   assert.equal(plan.feasible, false);
-  assert.ok(Math.abs(plan.uncoveredGrams - 50) < 1e-9, plan.uncoveredGrams);
+  assert.ok(Math.abs(plan.uncoveredGrams - (50 + mmToGrams(FIRMWARE_PURGE_MM_PER_SWAP))) < 1e-9, plan.uncoveredGrams);
   assert.equal(plan.totalPauses, 1);
 });
 
@@ -525,7 +526,7 @@ test("planner normalizes string spare grams instead of concatenating", () => {
     [{ id: "s", label: "S", grams: "40", material: "PLA", color: "Red", tempC: 210 }],
   );
   assert.equal(plan.feasible, false);
-  assert.ok(Math.abs(plan.uncoveredGrams - 10) < 1e-9, plan.uncoveredGrams);
+  assert.ok(Math.abs(plan.uncoveredGrams - (10 + mmToGrams(FIRMWARE_PURGE_MM_PER_SWAP))) < 1e-9, plan.uncoveredGrams);
   assert.equal(plan.headPlans[0].assignedSpares[0].grams, 40);
 });
 
@@ -542,7 +543,7 @@ test("planner load order: small-first listing must not fake infeasibility", () =
   const small = { id: "s50", label: "small50", grams: 50, material: "PLA", color: "Red", tempC: 210 };
   const big = { id: "s70", label: "big70", grams: 70, material: "PLA", color: "Red", tempC: 210 };
   for (const spares of [[small, big], [big, small]]) {
-    const plan = planRelay([head], spares);
+    const plan = planRelay([head], spares, { purgeMmPerSwap: 0 });
     assert.equal(plan.feasible, true);
     assert.equal(plan.uncoveredGrams, 0);
     assert.deepEqual(plan.pauses.map((p) => p.spareLabel), ["big70", "small50"]);
@@ -595,7 +596,7 @@ test("planner load order: middle permutation of three spares is tried", () => {
   const mk = (g) => ({ id: "s" + g, label: "s" + g, grams: g, material: "PLA", color: "Red", tempC: 210 });
   const spares = [mk(38), mk(64), mk(81)];
   for (const order of [spares, [spares[2], spares[0], spares[1]], [spares[1], spares[2], spares[0]]]) {
-    const plan = planRelay([head], order);
+    const plan = planRelay([head], order, { purgeMmPerSwap: 0 });
     assert.equal(plan.uncoveredGrams, 19);
     assert.deepEqual(plan.pauses.map((p) => p.spareLabel), ["s38", "s81", "s64"]);
   }
@@ -624,12 +625,12 @@ test("planner credits a denser same-family spare by volume, not grams", () => {
   }));
   const plaHead = { tool: 0, needGrams: 100, remainingGrams: 10, material: "PLA", color: "Black", tempC: 210, curve };
   const cfSpare = { id: "cf", label: "CF", grams: 100, material: "PLA-CF", color: "Black", tempC: 220 };
-  const plan = planRelay([plaHead], [cfSpare]);
+  const plan = planRelay([plaHead], [cfSpare], { purgeMmPerSwap: 0 });
   assert.equal(plan.feasible, false);
   assert.ok(Math.abs(plan.uncoveredGrams - (100 - 100 * 1.24 / 1.30)) < 1e-9, plan.uncoveredGrams);
   const cfHead = { ...plaHead, material: "PLA-CF", tempC: 220 };
   const plaSpare = { id: "pla", label: "PLA", grams: 96, material: "PLA", color: "Black", tempC: 210 };
-  assert.equal(planRelay([cfHead], [plaSpare]).feasible, true);
+  assert.equal(planRelay([cfHead], [plaSpare], { purgeMmPerSwap: 0 }).feasible, true);
 });
 
 test("M221 flow factor scales actual consumption, per-tool with T", () => {
@@ -818,4 +819,63 @@ test("tool returning after a park retract only draws past its old peak", () => {
     "T1", "G1 X20 E5", "T0", "G1 E10", "G1 X30 E5"].join("\n");
   const p = parseGcode(g);
   assert.equal(p.tools.find((t) => t.tool === 0).filamentMm, 105);
+});
+
+test("firmware purge allowance: exact-deficit spare runs dry by the purge", () => {
+  // Owner-reported U1 purge ~180 mm (~0.54 g PLA) per swap (Kuzuri).
+  // Curve 0/50/100, 50 g loaded pauses before layer 2 with nothing
+  // stranded, so a 50 g spare is exactly the deficit on paper — but
+  // the purge eats ~0.54 g of it before printing resumes.
+  const curve = [0, 50, 100].map((grams, i) => ({
+    layer: i + 1, line: i * 10, timeSec: i * 60, grams,
+  }));
+  const heads = [{ tool: 0, needGrams: 100, remainingGrams: 50, material: "PLA", color: "Red", tempC: 210, curve }];
+  const spare = (g) => [{ id: "s", label: "S" + g, grams: g, material: "PLA", color: "Red", tempC: 210 }];
+  const exact = planRelay(heads, spare(50));
+  assert.equal(exact.feasible, false);
+  assert.ok(Math.abs(exact.uncoveredGrams - mmToGrams(FIRMWARE_PURGE_MM_PER_SWAP)) < 1e-9);
+  assert.ok(Math.abs(exact.purgeGrams - mmToGrams(180)) < 1e-9);
+  assert.ok(exact.warnings.some((w) => w.includes("estimated firmware purge") && w.includes("not hardware-validated")));
+  // 1 g extra covers purge + deficit; disabling the allowance
+  // restores the old exact-deficit verdict.
+  assert.equal(planRelay(heads, spare(51)).feasible, true);
+  assert.equal(planRelay(heads, spare(50), { purgeMmPerSwap: 0 }).feasible, true);
+  // No swap, no purge: a loaded spool covering the job stays feasible.
+  const loaded = planRelay([{ ...heads[0], remainingGrams: 100 }], []);
+  assert.equal(loaded.feasible, true);
+  assert.equal(loaded.purgeGrams, 0);
+});
+
+test("firmware purge is charged per swap and by length, not grams", () => {
+  // Two swaps reserve twice the purge; a denser spare reserves more
+  // grams for the same 180 mm.
+  const curve = [0, 40, 80, 120].map((grams, i) => ({
+    layer: i + 1, line: i * 10, timeSec: i * 60, grams,
+  }));
+  const heads = [{ tool: 0, needGrams: 120, remainingGrams: 40, material: "PLA", color: "Red", tempC: 210, curve }];
+  const two = planRelay(heads, [
+    { id: "a", label: "A", grams: 41, material: "PLA", color: "Red", tempC: 210 },
+    { id: "b", label: "B", grams: 41, material: "PLA", color: "Red", tempC: 210 },
+  ]);
+  assert.equal(two.totalPauses, 2);
+  assert.ok(Math.abs(two.purgeGrams - 2 * mmToGrams(180, "PLA")) < 1e-9);
+  const cf = planRelay(heads, [
+    { id: "cf", label: "CF", grams: 90, material: "PLA-CF", color: "Red", tempC: 220 },
+  ]);
+  assert.ok(Math.abs(cf.pauses[0].purgeGrams - mmToGrams(180, "PLA-CF")) < 1e-9);
+  assert.ok(cf.pauses[0].purgeGrams > mmToGrams(180, "PLA"));
+});
+
+test("firmware purge: tiny spare never moves pauses backward; bad option falls back", () => {
+  const curve = [0, 50, 100].map((grams, i) => ({
+    layer: i + 1, line: i * 10, timeSec: i * 60, grams,
+  }));
+  const heads = [{ tool: 0, needGrams: 100, remainingGrams: 50, material: "PLA", color: "Red", tempC: 210, curve }];
+  const plan = planRelay(heads, [
+    { id: "tiny", label: "tiny", grams: 0.3, material: "PLA", color: "Red", tempC: 210 },
+    { id: "big", label: "big", grams: 60, material: "PLA", color: "Red", tempC: 210 },
+  ]);
+  assert.deepEqual(plan.pauses.map((p) => p.spareLabel), ["big"]);
+  assert.equal(plan.totalPauses, 1);
+  assert.equal(planRelay(heads, [], { purgeMmPerSwap: NaN }).purgeMmPerSwap, FIRMWARE_PURGE_MM_PER_SWAP);
 });

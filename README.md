@@ -30,6 +30,9 @@ and turns leftover spools from a liability into a plan.
    order: uncovered grams (print fails), number of pauses, colour mismatches, leftover waste.
    Compatibility is enforced: same material family, nozzle-temp window within 20 °C, optional
    exact-colour requirement. Incompatible spares are reported, never silently assigned.
+   Each relay swap also reserves an estimated firmware purge of ~180 mm of the new spool
+   (~0.54 g PLA, owner-reported — see Honest limits), so a spare that only just covers the
+   deficit on paper is not called feasible.
 4. **Exports** pause-ready G-code (`PAUSE` / `M600` / `M25`, your choice) with an `M117` prompt
    naming the spool to load, inserted *before* the layer in which capacity runs out — never
    mid-extrusion — plus a Markdown job sheet.
@@ -61,7 +64,7 @@ T1 and T3 both run dry, and a 2-colour coaster), and the same files live in
 ## Tests
 
 ```bash
-npm test             # 63 tests, node:test, zero dependencies
+npm test             # 68 tests, node:test, zero dependencies
 ```
 
 Covered: parser totals vs. the slicer metadata trailer, retraction cancellation, absolute-E/G92
@@ -101,6 +104,9 @@ survives `G90` toolchange blocks, and `; WIPE_TOWER_START/END` bounds the prime 
   which the spool would run dry, so a few tenths of a gram may remain on the old spool.
 - Print-time estimates derive from feedrates and ignore acceleration, so treat "≈35 min in" as a
   planning guide, not a promise.
+- The ~180 mm/swap firmware-purge allowance (110 + 30 + 20 + 20 mm) is an estimate reported
+  by one U1 owner, not measured by us on hardware; your firmware/profile may purge more or
+  less. It is charged by filament length, so denser materials reserve more grams.
 - Weigh your spools. The plan is only as good as the remaining-grams numbers you enter; leave a
   few grams of margin on overnight jobs.
 

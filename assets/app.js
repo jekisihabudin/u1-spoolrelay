@@ -206,7 +206,7 @@ function chartSvg(heads, plan) {
 function update() {
   if (!state.parsed) return;
   const heads = buildHeads();
-  const plan = planRelay(heads, state.spares, { strictColor: $("opt-strict-color").checked });
+  const plan = planRelay(heads, state.spares, { strictColor: $("opt-strict-color").checked, purgeMmPerSwap: Number($("opt-purge").value) });
   state.plan = plan;
   state.currentHeads = heads;
   const price = Math.max(0, Number($("opt-price").value) || 0);
@@ -268,7 +268,7 @@ function update() {
       : `🔁 Runs dry during layer ${hp.firstRunout?.layer ?? "?"} · relay pauses before it`;
     return `<div class="card"><h4><span class="dot" style="background:${toolColor(h)}"></span>T${hp.tool} · ${esc(h.color)}</h4>
       <div class="bar"><i style="width:${loadedPct}%;background:${toolColor(h)}"></i><i style="width:${sparePct}%;background:#f59e0b"></i></div>
-      <p>Needs <b>${hp.needGrams.toFixed(1)} g</b> · loaded <b>${hp.remainingGrams.toFixed(0)} g</b>${hp.suppliedGrams ? ` · spares <b>+${hp.suppliedGrams.toFixed(0)} g</b>` : ""}</p>
+      <p>Needs <b>${hp.needGrams.toFixed(1)} g</b> · loaded <b>${hp.remainingGrams.toFixed(0)} g</b>${hp.suppliedGrams ? ` · spares <b>+${hp.suppliedGrams.toFixed(0)} g net</b>` : ""}</p>
       <p>${status}</p></div>`;
   }).join("") + `</div>`;
 
@@ -278,10 +278,10 @@ function update() {
     (plan.pauses.length ? `<span><span class="dot" style="background:#f59e0b"></span>relay pause</span>` : "");
 
   $("pause-table").innerHTML = plan.pauses.length
-    ? `<table><thead><tr><th>#</th><th>When</th><th>Head</th><th>Load this spool</th><th>Consumed by then</th></tr></thead><tbody>` +
+    ? `<table><thead><tr><th>#</th><th>When</th><th>Head</th><th>Load this spool</th><th>Consumed by then</th><th>Est. purge</th></tr></thead><tbody>` +
       plan.pauses.map((p, i) => `<tr><td>${i + 1}</td><td>Before layer <b>${p.layer}</b> · ~${formatDuration(p.timeSec)} in</td>
         <td><span class="dot" style="background:${toolColor(heads[p.tool])}"></span>T${p.tool}</td>
-        <td>${esc(p.spareLabel)}</td><td>${p.atGrams.toFixed(1)} g</td></tr>`).join("") + `</tbody></table>`
+        <td>${esc(p.spareLabel)}</td><td>${p.atGrams.toFixed(1)} g</td><td>~${p.purgeGrams.toFixed(2)} g</td></tr>`).join("") + `</tbody></table>`
     : `<p class="hint">No pauses required for this job with the current spools.</p>`;
 
   const allWarnings = [...plan.warnings, ...filamentWarnings(state.parsed)];
@@ -326,7 +326,7 @@ function jobSheet() {
       (hp.uncoveredGrams > 0.05 ? ` — ⚠️ ${hp.uncoveredGrams.toFixed(1)} g SHORT` : "")),
     ``, `## Pause schedule`, ``,
     ...(plan.pauses.length
-      ? plan.pauses.map((p, i) => `${i + 1}. Before layer ${p.layer} (~${formatDuration(p.timeSec)} in): load "${p.spareLabel}" on T${p.tool}`)
+      ? plan.pauses.map((p, i) => `${i + 1}. Before layer ${p.layer} (~${formatDuration(p.timeSec)} in): load "${p.spareLabel}" on T${p.tool} (est. firmware purge ~${p.purgeGrams.toFixed(2)} g, owner-reported)`)
       : ["No pauses needed."]),
     ...(state.extraTools?.length
       ? [``, `⚠️ This file also extrudes on ${state.extraTools.map((t) => "T" + t.tool).join(", ")} — outside the U1's T0–T3 and NOT covered by this plan.`]
@@ -357,6 +357,7 @@ $("btn-sample2").addEventListener("click", () => loadGcode("sample-2color-coaste
 $("opt-command").addEventListener("change", update);
 $("opt-strict-color").addEventListener("change", update);
 $("opt-price").addEventListener("input", update);
+$("opt-purge").addEventListener("input", update);
 $("file-input").addEventListener("change", async (e) => {
   const f = e.target.files[0];
   if (f) loadGcode(f.name, await f.text());

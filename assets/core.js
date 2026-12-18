@@ -24,6 +24,14 @@ export const MATERIALS = {
 
 export const FILAMENT_DIAMETER_MM = 1.75;
 
+// Owner-reported U1 firmware purge on a spool swap (Kuzuri, 18 Dec
+// 2026): ~110 + 30 + 20 + 20 mm of filament before printing resumes,
+// ≈0.54 g for PLA. This is an estimate from one owner's machine, not
+// hardware-validated by us, so the planner reserves it per relay swap
+// and labels it as an estimate wherever it is shown. Length (mm), not
+// grams, so denser materials reserve proportionally more grams.
+export const FIRMWARE_PURGE_MM_PER_SWAP = 180;
+
 /** Grams for a length of 1.75 mm filament. */
 export function mmToGrams(mm, material = "PLA", densityOverride = null) {
   const density = densityOverride > 0 ? densityOverride : (MATERIALS[material] || MATERIALS.PLA).density;
@@ -620,6 +628,13 @@ export function compatibility(spare, head, { strictColor = false, maxTempDeltaC 
  */
 export function planRelay(heads, spares, options = {}) {
   const { strictColor = false } = options;
+  // Firmware purge reserved per relay swap; 0 disables it (e.g. a
+  // firmware/profile that does not purge on resume). A non-finite or
+  // negative value must not silently drop the allowance: NaN falls
+  // back to the owner-reported estimate, negative clamps to 0.
+  const purgeMmPerSwap = Number.isFinite(options.purgeMmPerSwap)
+    ? Math.min(10000, Math.max(0, options.purgeMmPerSwap))
+    : FIRMWARE_PURGE_MM_PER_SWAP;
   // Non-finite grams must not poison the plan: NaN remaining made the
   // deficit NaN (no pause planned, feasible=false, no warning), and an
   // Infinity spare (typing 1e999 in the grams field) produced Infinity
@@ -697,6 +712,10 @@ export function planRelay(heads, spares, options = {}) {
         timeSec: at.timeSec,
         line: at.line,
         atGrams: at.startGrams,
+        purgeMm: purgeMmPerSwap,
+        // Actual grams off this spare (capped at what it holds);
+        // coverage/uncovered use head-equivalent grams instead.
+        purgeGrams: Math.min(spare.grams, mmToGrams(purgeMmPerSwap, spare.material)),
       };
       if (events.length && events[events.length - 1].line === at.line) {
         events[events.length - 1] = event;
@@ -710,9 +729,17 @@ export function planRelay(heads, spares, options = {}) {
       // spare (PLA-CF on a PLA head) yields fewer mm per gram.
       // Gram-for-gram credit called a 100 g PLA-CF spare feasible
       // for a 100 g PLA job it actually finishes 4.6 g short.
-      const headDensity = (MATERIALS[h.material] || MATERIALS.PLA).density;
-      const spareDensity = (MATERIALS[spare.material] || MATERIALS.PLA).density;
-      emptyAt = at.startGrams + spare.grams * (headDensity / spareDensity);
+      // The firmware purge eats the first purgeMmPerSwap of the new
+      // spool before printing resumes, so only the length beyond it
+      // can cover the job. A spare smaller than the purge contributes
+      // nothing (emptyAt stays at the pause point; a successor pauses
+      // on the same line and replaces it, purging only once — the
+      // replaced spare is never actually loaded). Crediting by length
+      // also keeps the cross-density case right: a denser spare
+      // yields fewer mm per gram, purge included.
+      const spareMm = gramsToMm(spare.grams, spare.material);
+      const usableMm = Math.max(0, spareMm - purgeMmPerSwap);
+      emptyAt = at.startGrams + mmToGrams(usableMm, h.material);
     }
     return {
       events,
@@ -852,6 +879,7 @@ export function planRelay(heads, spares, options = {}) {
       remainingGrams: remainings[i],
       deficitGrams: deficits[i],
       assignedSpares: sim.loaded,
+      purgeGrams: sim.events.reduce((s, e) => s + e.purgeGrams, 0),
       suppliedGrams: Math.max(0, sim.emptyAt - remainings[i]),
       uncoveredGrams: sim.uncovered,
       leftoverGrams: sim.waste,
@@ -862,6 +890,13 @@ export function planRelay(heads, spares, options = {}) {
 
   pauses.sort((a, b) => (a.timeSec ?? Infinity) - (b.timeSec ?? Infinity));
   const warnings = [];
+  if (pauses.length && purgeMmPerSwap > 0) {
+    warnings.push(
+      `Relay plan reserves an estimated firmware purge of ~${purgeMmPerSwap} mm ` +
+      `(~${mmToGrams(purgeMmPerSwap, "PLA").toFixed(2)} g PLA) per spool swap, ` +
+      `owner-reported and not hardware-validated by us — a spare that only just ` +
+      `covers the deficit on paper is not called feasible; if your machine purges more, raise the allowance.`);
+  }
   for (const hp of headPlans) {
     if (hp.uncoveredGrams > 0.05) {
       warnings.push(
@@ -884,6 +919,8 @@ export function planRelay(heads, spares, options = {}) {
     pauses,
     warnings,
     totalPauses: pauses.length,
+    purgeMmPerSwap,
+    purgeGrams: pauses.reduce((s, p) => s + p.purgeGrams, 0),
     uncoveredGrams: best.score[0],
     wasteGrams: best.score[3],
     feasible: best.score[0] <= 0.05,

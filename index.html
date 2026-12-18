@@ -58,6 +58,9 @@
         </select>
       </label>
       <label class="opt check"><input type="checkbox" id="opt-strict-color"> Require exact colour match for relays</label>
+      <label class="opt">Est. firmware purge per swap (mm, owner-reported; 0 = none)
+        <input type="number" id="opt-purge" value="180" min="0" step="10">
+      </label>
       <label class="opt">Filament price (per kg, for cost readout)
         <input type="number" id="opt-price" value="22" min="0" step="1">
       </label>
@@ -87,7 +90,7 @@
     <h2>How it works</h2>
     <div class="how-grid">
       <article><span>1</span><h3>Parse</h3><p>Peak net extrusion is tracked per toolhead (a park retract that is never deretracted still counts against the spool), across absolute/relative E modes, G92 resets and prime-tower segments — then converted to grams with real material densities, preferring the slicer's own footer totals.</p></article>
-      <article><span>2</span><h3>Optimise</h3><p>Every compatible assignment of your spare spools to the four heads is searched. The winner minimises uncovered grams first, then pauses, then colour mismatches, then waste.</p></article>
+      <article><span>2</span><h3>Optimise</h3><p>Every compatible assignment of your spare spools to the four heads is searched. The winner minimises uncovered grams first, then pauses, then colour mismatches, then waste. Each swap reserves an estimated ~180&nbsp;mm firmware purge (~0.54&nbsp;g PLA, owner-reported, not hardware-validated by us) from the new spool.</p></article>
       <article><span>3</span><h3>Relay</h3><p>Each swap is scheduled at the exact layer boundary where capacity runs out, and written into the exported G-code with an on-screen <code>M117</code> prompt naming the spool to load.</p></article>
     </div>
   </section>
