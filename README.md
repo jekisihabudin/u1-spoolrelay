@@ -85,10 +85,12 @@ and real Snapmaker Orca marker order from a U1 owner's file: duplicate layer mar
 (`;LAYER_CHANGE` + `;BEFORE/AFTER_LAYER_CHANGE`) count once, Klipper `M83` relative E
 survives `G90` toolchange blocks, and `; WIPE_TOWER_START/END` bounds the prime tower.
 Also covered: prime-segment nesting (`CP EMPTY GRID` inside `WIPE_TOWER` and vice versa),
-a missing segment END not leaking into later layers, underscore marker variants
+a missing segment END not leaking into later layers (including past a duplicate-suppressed
+layer marker after E-only or empty prime), underscore marker variants
 (`CP_TOOLCHANGE_START`), E-only prime past retract debt, footer validation (decimal-comma
-totals, negative/stale figures dropped, explicit prime 0 honoured, T4 extrusion with 0 g
-listed still counted), source-file `M25` commented out on export, and the UI blocking all
+totals, negative/stale figures dropped — including a total far above the per-filament sum,
+which falls back to the parsed sum with a warning — explicit prime 0 honoured, T4 extrusion
+with 0 g listed still counted), source-file `M25` commented out on export, and the UI blocking all
 exports on a duplicated physical head (including a ≤0.05 g filament) with the picker
 resetting on each new file.
 

@@ -961,6 +961,33 @@ test("prime: missing END does not leak into later layers", () => {
   }
 });
 
+test("prime: missing END does not leak past a duplicate-suppressed layer marker", () => {
+  // E-only prime does not re-arm extrudedSinceLayerMarker, so the
+  // marker after it is duplicate-suppressed for layer counting.
+  // The tower reset must not be gated on that count: 12 mm of
+  // E-only CP prime + a 10 mm model move read 22 mm of prime.
+  for (const start of ["; CP TOOLCHANGE START", "; WIPE_TOWER_START",
+                       "; CP EMPTY GRID START", ";TYPE:Prime tower"]) {
+    const eOnly = ["M83", ";LAYER_CHANGE", "G1 X10 E10", ";LAYER_CHANGE",
+      start, "G1 E12", ";LAYER_CHANGE", "G1 X20 E10"].join("\n");
+    const p = parseGcode(eOnly);
+    assert.equal(p.primeTowerMm, 12, start);
+    assert.equal(p.layerCount, 2, start); // duplicate still not counted
+    // Empty segment: START, suppressed marker, model move = 0, not 10.
+    const empty = ["M83", ";LAYER_CHANGE", "G1 X10 E10", ";LAYER_CHANGE",
+      start, ";LAYER_CHANGE", "G1 X20 E10"].join("\n");
+    const q = parseGcode(empty);
+    assert.equal(q.primeTowerMm, 0, start);
+    assert.equal(q.layerCount, 2, start);
+  }
+  // BEFORE_LAYER_CHANGE is a boundary too, even when LAYER_CHANGE
+  // is the counted marker and model extrusion sits between them.
+  const before = ["M83", ";LAYER_CHANGE", "G1 X10 E10", ";LAYER_CHANGE",
+    "; CP TOOLCHANGE START", "G1 E12", ";BEFORE_LAYER_CHANGE",
+    "G1 X20 E10", ";LAYER_CHANGE", "G1 X30 E10"].join("\n");
+  assert.equal(parseGcode(before).primeTowerMm, 12);
+});
+
 test("prime: underscore CP_TOOLCHANGE variant and E-only prime count", () => {
   const g = ["M83", ";LAYER_CHANGE", "T1",
     "; CP_TOOLCHANGE_START", "G1 E12",
@@ -999,6 +1026,41 @@ test("footer: decimal comma, negatives, and inconsistent totals are handled", ()
     "; total filament used [g] = 2.87",
     "; prime tower filament used [g] = 9.99"].join("\n"));
   assert.equal(primeTooBig.slicerPrimeTowerGrams, null);
+});
+
+test("footer: total far above the per-filament sum is distrusted", () => {
+  // Stale trailer: per-filament 1.41 + 1.46 g, total = 100 g used
+  // to display 100.00 g with no warning. Dropped, but kept as
+  // rejected so the UI can warn and show the parsed sum instead.
+  const staleHigh = parseGcode(["M83", ";LAYER_CHANGE",
+    "T0", "G1 X10 E100", "T1", "G1 X20 E100",
+    "; filament used [g] = 1.41, 1.46",
+    "; total filament used [g] = 100"].join("\n"));
+  assert.equal(staleHigh.slicerTotalGrams, null);
+  assert.equal(staleHigh.slicerTotalGramsRejected, 100);
+  // Tolerance is max(0.1 g, 1% of the per-filament sum): rounding
+  // of the 2-decimal entries stays trusted, beyond it does not.
+  const within = parseGcode(["M83", ";LAYER_CHANGE", "G1 X10 E100",
+    "; filament used [g] = 1.41, 1.46",
+    "; total filament used [g] = 2.96"].join("\n"));
+  assert.equal(within.slicerTotalGrams, 2.96);
+  assert.equal(within.slicerTotalGramsRejected, null);
+  const beyond = parseGcode(["M83", ";LAYER_CHANGE", "G1 X10 E100",
+    "; filament used [g] = 1.41, 1.46",
+    "; total filament used [g] = 3.10"].join("\n"));
+  assert.equal(beyond.slicerTotalGrams, null);
+  assert.equal(beyond.slicerTotalGramsRejected, 3.10);
+  // 1% arm on a large job: +4 g on 500 g trusted, +10 g not.
+  const large = (total) => parseGcode(["M83", ";LAYER_CHANGE", "G1 X10 E100",
+    "; filament used [g] = 300.00, 200.00",
+    `; total filament used [g] = ${total}`].join("\n")).slicerTotalGrams;
+  assert.equal(large("504.00"), 504);
+  assert.equal(large("510.00"), null);
+  // No per-filament list: no sum to contradict, total kept (the
+  // UI planned-sum check is the guard there).
+  const noList = parseGcode("M83\n;LAYER_CHANGE\nG1 X10 E100\n; total filament used [g] = 100");
+  assert.equal(noList.slicerTotalGrams, 100);
+  assert.equal(noList.slicerTotalGramsRejected, null);
 });
 
 test("footer: T4 with large extrusion but 0 g listed still counts as used", () => {

@@ -287,16 +287,29 @@ export function parseGcode(text) {
           }
         }
       }
-      if ((isLayerMarker(lc) || isBeforeMarker) && extrudedSinceLayerMarker) {
-        extrudedSinceLayerMarker = false;
-        layerIndex++;
+      // BEFORE_LAYER_CHANGE is a layer-boundary token even when a
+      // following LAYER_CHANGE is the one counted; AFTER_ is not
+      // (it can sit between LAYER_CHANGE and that layer's prime).
+      const isBeforeToken = /^BEFORE_LAYER_CHANGE(?![_A-Z])/.test(lc);
+      if (isLayerMarker(lc) || isBeforeMarker || isBeforeToken) {
         // No prime segment spans a layer boundary, and a START whose
         // END is missing (truncated/custom G-code) must not charge
-        // every later layer to the tower (CP START without END read
-        // 30 mm of prime for 10 mm). Reset every flag; the new
-        // layer's own markers re-arm what applies.
+        // later extrusion to the tower (CP START without END read
+        // 30 mm of prime for 10 mm). Reset every flag on *every*
+        // layer marker, not only a counted one: an E-only prime
+        // (or an empty segment) does not re-arm
+        // extrudedSinceLayerMarker, so the next marker is
+        // duplicate-suppressed for layer counting — gating the
+        // reset on that count leaked the segment past it (E-only
+        // CP prime 12 mm + next model move read 22 mm; an empty
+        // CP segment read 10 mm for 0). The new layer's own
+        // markers re-arm what applies.
         towerFlags.wipe = towerFlags.emptyGrid = towerFlags.cp = towerFlags.type = false;
-        snapshotLayer(i);
+        if ((isLayerMarker(lc) || isBeforeMarker) && extrudedSinceLayerMarker) {
+          extrudedSinceLayerMarker = false;
+          layerIndex++;
+          snapshotLayer(i);
+        }
       } else if (/^WIPE[ _]TOWER[ _]START\b/.test(lc)) {
         // Snapmaker Orca marks tower segments with WIPE_TOWER_START/END
         // (and CP EMPTY GRID for sparse-layer upkeep) instead of, or as
@@ -575,10 +588,13 @@ export function parseGcode(text) {
   // 2.87 g — the T4+ filament was excluded from the T0–T3 sum).
   // Values may be a single number or a per-filament list; sum
   // either form. But the footer is not trusted blindly: negative
-  // entries, a total below the per-filament sum, or a prime figure
-  // above the job total are corrupt/stale, so the figure is dropped
-  // (null) and the UI falls back to parsed sums. An explicit prime
-  // 0 is kept as 0 — it is data, not absence.
+  // entries, a total inconsistent with the per-filament sum in
+  // either direction, or a prime figure above the job total are
+  // corrupt/stale, so the figure is dropped (null, with the
+  // rejected total kept in slicerTotalGramsRejected so the UI can
+  // warn instead of silently swapping numbers) and the UI falls
+  // back to parsed sums. An explicit prime 0 is kept as 0 — it is
+  // data, not absence.
   // NOTE: no Snorca trailer we have seen carries a prime-tower
   // grams key (likely total only), so slicerPrimeTowerGrams is
   // normally null and the displayed prime is the parsed segment
@@ -593,10 +609,30 @@ export function parseGcode(text) {
     return null;
   };
   const perFilamentSum = toolList.reduce((s, t) => s + (t.slicerGrams || 0), 0);
+  const hasPerFilament = toolList.some((t) => t.slicerGrams !== null);
   let slicerTotalGrams = metaGrams(["total filament used [g]"]);
+  let slicerTotalGramsRejected = null;
+  // Upper bound, symmetric in spirit to the lower one: total and
+  // per-filament figures are the same slicer arithmetic, so they
+  // should agree within rounding of the 2-decimal entries. Allow
+  // max(0.1 g, 1% of the per-filament sum) for that rounding (and
+  // any minor unallocated flush/purge accounting) — generous for
+  // a 2.87 g job, still far below a stale trailer (per-filament
+  // 1.41 + 1.46 g with total = 100 g displayed 100.00 g with no
+  // warning). Only applied when a per-filament list is present:
+  // with none, there is no sum to be inconsistent with, and the
+  // UI's planned-sum check is the guard. A total rejected here
+  // may also mean the per-filament list is incomplete (a tool
+  // listed at 0 g that plainly extrudes); the parsed-sum fallback
+  // covers that tool from its extrusion, and the warning says
+  // "inconsistent", not which figure is wrong.
+  const totalUpperTolerance = Math.max(0.1, perFilamentSum * 0.01);
   if (slicerTotalGrams !== null &&
       (slicerTotalGrams < perFilamentSum - 0.05 ||
+       (hasPerFilament &&
+        slicerTotalGrams > perFilamentSum + totalUpperTolerance + 1e-9) ||
        (slicerTotalGrams === 0 && toolList.some((t) => t.filamentMm > 10)))) {
+    slicerTotalGramsRejected = slicerTotalGrams;
     slicerTotalGrams = null;
   }
   let slicerPrimeTowerGrams = metaGrams([
@@ -618,6 +654,7 @@ export function parseGcode(text) {
     layerCount: layerIndex,
     timeSec,
     slicerTotalGrams,
+    slicerTotalGramsRejected,
     slicerPrimeTowerGrams,
     sourceM25Count,
     primeTowerMm: Math.max(0, primeTowerMm),

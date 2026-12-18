@@ -233,14 +233,25 @@ function update() {
     .reduce((sum, t) => sum + (t.slicerGrams > 0 ? t.slicerGrams
       : mmToGrams(t.filamentMm, MATERIALS[t.materialType] ? t.materialType : "PLA", t.density)), 0);
   // Footer total is preferred, but not blindly: core already drops
-  // a total below the per-filament sum; here a total far below the
-  // planned+extra sum (stale trailer) falls back to the parsed sum
-  // with a warning instead of understating the job.
+  // a total inconsistent with the per-filament sum (either
+  // direction, keeping it in slicerTotalGramsRejected); here a
+  // total far from the planned+extra sum in either direction
+  // (stale trailer) falls back to the parsed sum with a warning
+  // instead of misstating the job. The planned sum is an estimate
+  // (assumed densities where the footer gives none), so this
+  // window is wider than core's footer-vs-footer bound:
+  // max(0.1 g, 5% of the planned sum) each way.
   const plannedTotalG = totalG + extraG;
   const footerTotalG = state.parsed.slicerTotalGrams;
+  const rejectedFooterTotalG = state.parsed.slicerTotalGramsRejected ?? null;
+  const perFilamentSumG = state.parsed.tools
+    .reduce((sum, t) => sum + (t.slicerGrams || 0), 0);
+  const footerToleranceG = Math.max(0.1, plannedTotalG * 0.05);
   const footerTotalTrusted = footerTotalG !== null && footerTotalG !== undefined &&
-    footerTotalG >= plannedTotalG - Math.max(0.1, plannedTotalG * 0.05);
-  state.footerTotalDistrusted = footerTotalG !== null && footerTotalG !== undefined && !footerTotalTrusted;
+    footerTotalG >= plannedTotalG - footerToleranceG &&
+    footerTotalG <= plannedTotalG + footerToleranceG + 1e-9;
+  state.footerTotalDistrusted = rejectedFooterTotalG !== null ||
+    (footerTotalG !== null && footerTotalG !== undefined && !footerTotalTrusted);
   const displayTotalG = footerTotalTrusted ? footerTotalG : plannedTotalG;
   // Explicit footer prime 0 is data, not absence. Normally Snorca
   // trailers carry no prime key, so this is the parsed segment sum
@@ -330,8 +341,15 @@ function update() {
     : `<p class="hint">No pauses required for this job with the current spools.</p>`;
 
   const allWarnings = [...plan.warnings, ...filamentWarnings(state.parsed)];
-  if (state.footerTotalDistrusted) {
-    allWarnings.push(`Slicer footer total (${footerTotalG.toFixed(2)} g) is below the planned filament sum (${plannedTotalG.toFixed(2)} g), so it was ignored and the parsed sum is shown instead.`);
+  if (rejectedFooterTotalG !== null) {
+    // A rejected 0 g total contradicts the extrusion itself, not
+    // (only) the per-filament sum, which may also read 0/absent.
+    allWarnings.push(rejectedFooterTotalG === 0
+      ? `Slicer footer total (0.00 g) contradicts the extrusion in this file, so it was ignored and the parsed sum (${plannedTotalG.toFixed(2)} g) is shown instead.`
+      : `Slicer footer total (${rejectedFooterTotalG.toFixed(2)} g) is inconsistent with the per-filament sum (${perFilamentSumG.toFixed(2)} g), so it was ignored and the parsed sum (${plannedTotalG.toFixed(2)} g) is shown instead.`);
+  } else if (state.footerTotalDistrusted) {
+    const direction = footerTotalG < plannedTotalG ? "below" : "above";
+    allWarnings.push(`Slicer footer total (${footerTotalG.toFixed(2)} g) is ${direction} the planned filament sum (${plannedTotalG.toFixed(2)} g), so it was ignored and the parsed sum is shown instead.`);
   }
   // Any used filament counts, however small: a ≤0.05 g filament
   // picked onto the same head as another still cannot load.

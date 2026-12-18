@@ -245,3 +245,44 @@ test("total falls back to planned+T4+ without footer; prime 0 honoured", async (
   assert.doesNotMatch(el("job-stats").innerHTML, /<b>2\.87 g<\/b>Filament total/);
   assert.match(el("warnings").innerHTML, /footer total \(2\.87 g\) is below the planned/);
 });
+
+test("stale footer total far above the per-filament sum falls back with a warning", async () => {
+  // Per-filament 1.41 + 1.46 g, total = 100 g: used to display
+  // 100.00 g with no warning. Now the parsed sum (2.87 g) shows.
+  await load("stale-high-total.gcode", [
+    "M83", ";LAYER_CHANGE",
+    "T0", "G1 X10 Y10 E100 F1800",
+    "T1", "G1 X20 Y10 E100 F1800",
+    "; filament used [g] = 1.41, 1.46",
+    "; total filament used [g] = 100",
+  ].join("\n"));
+  assert.match(el("job-stats").innerHTML, /<b>2\.87 g<\/b>Filament total/);
+  assert.doesNotMatch(el("job-stats").innerHTML, /100\.00 g/);
+  assert.match(el("warnings").innerHTML,
+    /footer total \(100\.00 g\) is inconsistent with the per-filament sum \(2\.87 g\)/);
+  assert.match(el("warnings").innerHTML, /parsed sum \(2\.87 g\) is shown instead/);
+  // No per-filament list: a total far above the planned sum is
+  // distrusted by the UI check instead (~0.30 g planned here).
+  await load("stale-high-no-list.gcode", [
+    "M83", ";LAYER_CHANGE", "T0", "G1 X10 Y10 E100 F1800",
+    "; total filament used [g] = 100",
+  ].join("\n"));
+  assert.doesNotMatch(el("job-stats").innerHTML, /100\.00 g/);
+  assert.match(el("warnings").innerHTML, /footer total \(100\.00 g\) is above the planned/);
+  // Within the UI window (max(0.1 g, 5% of planned ~29.83 g)) a
+  // footer total above the planned sum is still trusted.
+  await load("footer-within-window.gcode", [
+    "M83", ";LAYER_CHANGE", "T0", "G1 X10 Y10 E10000 F1800",
+    "; total filament used [g] = 31.00",
+  ].join("\n"));
+  assert.match(el("job-stats").innerHTML, /<b>31\.00 g<\/b>Filament total/);
+  assert.doesNotMatch(el("warnings").innerHTML, /footer total/);
+  // A 0 g footer total on an extruding file is rejected with a
+  // warning naming the extrusion, not a 0.00 g per-filament sum.
+  await load("zero-total.gcode", [
+    "M83", ";LAYER_CHANGE", "T0", "G1 X10 Y10 E10000 F1800",
+    "; total filament used [g] = 0",
+  ].join("\n"));
+  assert.doesNotMatch(el("job-stats").innerHTML, /<b>0\.00 g<\/b>Filament total/);
+  assert.match(el("warnings").innerHTML, /footer total \(0\.00 g\) contradicts the extrusion/);
+});
