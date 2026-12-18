@@ -104,7 +104,7 @@ function materialOptions(selected) {
 function renderHeads() {
   $("heads").innerHTML = state.heads.map((h) => `
     <div class="head-row">
-      <div class="head-tag" data-tag="${h.tool}" style="background:${toolColor(h)};color:${tagTextColor(toolColor(h))}">T${h.tool}</div>
+      <div class="head-tag" data-tag="${h.tool}" style="background:${toolColor(h)};color:${tagTextColor(toolColor(h))}">${headLabel(h.tool, h.physicalHead)}</div>
       <div class="mini-grid">
         <label>Colour<input data-head="${h.tool}" data-field="color" value="${esc(h.color)}"></label>
         <label>Material<select data-head="${h.tool}" data-field="material">${materialOptions(h.material)}</select></label>
@@ -117,9 +117,13 @@ function renderHeads() {
       const h = state.heads[Number(el.dataset.head)];
       const f = el.dataset.field;
       h[f] = f === "remainingGrams" ? Math.max(0, Number(el.value) || 0) : f === "physicalHead" ? Number(el.value) : el.value;
-      if (f === "color") {
+      if (f === "color" || f === "physicalHead") {
         const tag = document.querySelector(`[data-tag="${h.tool}"]`);
-        if (tag) { tag.style.background = toolColor(h); tag.style.color = tagTextColor(toolColor(h)); }
+        if (tag) {
+          tag.style.background = toolColor(h);
+          tag.style.color = tagTextColor(toolColor(h));
+          tag.textContent = headLabel(h.tool, h.physicalHead);
+        }
       }
       update();
     });
@@ -228,9 +232,22 @@ function update() {
   const extraG = state.parsed.tools.filter((t) => t.tool > 3 && t.used)
     .reduce((sum, t) => sum + (t.slicerGrams > 0 ? t.slicerGrams
       : mmToGrams(t.filamentMm, MATERIALS[t.materialType] ? t.materialType : "PLA", t.density)), 0);
-  const displayTotalG = state.parsed.slicerTotalGrams > 0
-    ? state.parsed.slicerTotalGrams : totalG + extraG;
-  const primeG = state.parsed.slicerPrimeTowerGrams > 0
+  // Footer total is preferred, but not blindly: core already drops
+  // a total below the per-filament sum; here a total far below the
+  // planned+extra sum (stale trailer) falls back to the parsed sum
+  // with a warning instead of understating the job.
+  const plannedTotalG = totalG + extraG;
+  const footerTotalG = state.parsed.slicerTotalGrams;
+  const footerTotalTrusted = footerTotalG !== null && footerTotalG !== undefined &&
+    footerTotalG >= plannedTotalG - Math.max(0.1, plannedTotalG * 0.05);
+  state.footerTotalDistrusted = footerTotalG !== null && footerTotalG !== undefined && !footerTotalTrusted;
+  const displayTotalG = footerTotalTrusted ? footerTotalG : plannedTotalG;
+  // Explicit footer prime 0 is data, not absence. Normally Snorca
+  // trailers carry no prime key, so this is the parsed segment sum
+  // (labelled as an estimate, unproven vs the slicer's figure).
+  const primeFromFooter = state.parsed.slicerPrimeTowerGrams !== null &&
+    state.parsed.slicerPrimeTowerGrams !== undefined;
+  const primeG = primeFromFooter
     ? state.parsed.slicerPrimeTowerGrams
     : Object.entries(state.parsed.primeTowerMmByTool || {})
         .reduce((sum, [t, mm]) => sum + mmToGrams(mm, heads[Number(t)]?.material || "PLA", state.parsed.tools.find((x) => x.tool === Number(t))?.density), 0);
@@ -241,7 +258,7 @@ function update() {
     ["Tool changes", state.parsed.toolchanges],
     ["Est. print time", formatDuration(state.parsed.timeSec)],
     ["Filament total", `${displayTotalG.toFixed(2)} g${extraG > 0 ? ` (incl. T4+; T0–T3 planned ${totalG.toFixed(2)} g)` : ""}`],
-    ["Prime tower", `${primeG.toFixed(2)} g`],
+    [primeFromFooter ? "Prime tower (slicer footer)" : "Prime tower (parsed est.)", `${primeG.toFixed(2)} g`],
     ["Filament cost", price ? `$${(displayTotalG / 1000 * price).toFixed(2)}` : "—"],
   ].map(([k, v]) => `<div class="stat"><b>${esc(v)}</b>${k}</div>`).join("");
 
@@ -254,7 +271,13 @@ function update() {
   // unchecked (their filament is not in totalG either).
   const onlyExtra = totalG <= 0.05 && extraTools.length > 0;
   const noExtrusion = totalG <= 0.05 && !extraTools.length;
-  state.planValid = !noExtrusion && !onlyExtra;
+  // Every export (G-code, job sheet, copy) checks this one reason,
+  // so the alert always names the actual blocker.
+  state.exportBlockReasons = [
+    ...(onlyExtra ? [`This file extrudes only on ${extraLabel}, outside the U1's T0–T3 — nothing plannable to export.`] : []),
+    ...(noExtrusion ? ["No plannable T0–T3 extrusion in the loaded file — nothing to export."] : []),
+  ];
+  state.planValid = state.exportBlockReasons.length === 0;
   const firstPause = plan.pauses[0];
   $("verdict").className = plan.feasible && !noExtrusion && !extraTools.length ? "good" : "bad";
   $("verdict").innerHTML = onlyExtra
@@ -307,12 +330,21 @@ function update() {
     : `<p class="hint">No pauses required for this job with the current spools.</p>`;
 
   const allWarnings = [...plan.warnings, ...filamentWarnings(state.parsed)];
-  const picked = heads.filter((h) => h.needGrams > 0.05).map((h) => h.physicalHead);
+  if (state.footerTotalDistrusted) {
+    allWarnings.push(`Slicer footer total (${footerTotalG.toFixed(2)} g) is below the planned filament sum (${plannedTotalG.toFixed(2)} g), so it was ignored and the parsed sum is shown instead.`);
+  }
+  // Any used filament counts, however small: a ≤0.05 g filament
+  // picked onto the same head as another still cannot load.
+  const picked = heads.filter((h) => h.needGrams > 0).map((h) => h.physicalHead);
   const dupHeads = [...new Set(picked.filter((n, i) => picked.indexOf(n) !== i))];
+  state.dupHeads = dupHeads;
   if (dupHeads.length) {
     allWarnings.push(`Two filaments are picked for the same physical head (${dupHeads.map((n) => "Head " + n).join(", ")}) — check the head picker; only one spool can load on a head.`);
     // A duplicated head is not a warning-level issue: the plan
-    // cannot be executed as picked, so no green verdict, no export.
+    // cannot be executed as picked, so no green verdict and no
+    // export of any kind (G-code, job sheet, or copied summary).
+    state.exportBlockReasons.push(
+      `Two filaments are picked for the same physical head (${dupHeads.map((n) => "Head " + n).join(", ")}) — fix the head picker before exporting.`);
     state.planValid = false;
     $("verdict").className = "bad";
     $("verdict").innerHTML = `<b>⚠️ Two filaments are picked for the same physical head (${dupHeads.map((n) => "Head " + n).join(", ")}).</b>
@@ -364,6 +396,9 @@ function jobSheet() {
     ...(plan.pauses.length
       ? plan.pauses.map((p, i) => `${i + 1}. Before layer ${p.layer} (~${formatDuration(p.timeSec)} in): load "${p.spareLabel}" on ${headLabel(p.tool, p.physicalHead)} (est. firmware purge ~${p.purgeGrams.toFixed(2)} g, owner-reported)`)
       : ["No pauses needed."]),
+    ...(state.dupHeads?.length
+      ? [``, `⚠️ Two filaments are picked for the same physical head (${state.dupHeads.map((n) => "Head " + n).join(", ")}) — this plan cannot be executed as picked.`]
+      : []),
     ...(state.extraTools?.length
       ? [``, `⚠️ This file also extrudes on ${state.extraTools.map((t) => "T" + t.tool).join(", ")} — outside the U1's T0–T3 and NOT covered by this plan.`]
       : []),
@@ -373,13 +408,26 @@ function jobSheet() {
   return lines.join("\n");
 }
 
+// One guard for every export path: a duplicated head (or an
+// unplannable file) blocks the job sheet and copied summary too,
+// not just the G-code, and the alert names the real reason.
+function exportBlocked() {
+  if (state.planValid) return false;
+  alert((state.exportBlockReasons || []).join("\n") ||
+    "No plannable T0–T3 extrusion in the loaded file — nothing to export.");
+  return true;
+}
 $("btn-export-gcode").addEventListener("click", () => {
-  if (!state.planValid) { alert("No plannable T0–T3 extrusion in the loaded file — nothing to export."); return; }
+  if (exportBlocked()) return;
   const out = insertPauses(state.gcodeText, state.plan.pauses, { command: $("opt-command").value });
   download(state.fileName.replace(/\.gcode$/i, "") + "-spoolrelay.gcode", out);
 });
-$("btn-export-sheet").addEventListener("click", () => download("spoolrelay-job-sheet.md", jobSheet(), "text/markdown"));
+$("btn-export-sheet").addEventListener("click", () => {
+  if (exportBlocked()) return;
+  download("spoolrelay-job-sheet.md", jobSheet(), "text/markdown");
+});
 $("btn-copy").addEventListener("click", async (e) => {
+  if (exportBlocked()) return;
   await navigator.clipboard.writeText(jobSheet());
   e.target.textContent = "Copied ✓";
   setTimeout(() => (e.target.textContent = "Copy summary"), 1600);

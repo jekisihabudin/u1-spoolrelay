@@ -142,11 +142,18 @@ export function parseGcode(text) {
   // 18 Dec: prime read 1.2 g vs slicer 2.25 g — the per-toolchange
   // prime lives in CP TOOLCHANGE segments the parser did not know,
   // and one shared boolean let a TYPE: marker inside a WIPE/CP
-  // segment switch the whole tower off). OR of the three.
-  const towerFlags = { wipe: false, cp: false, type: false };
-  const inPrimeTower = () => towerFlags.wipe || towerFlags.cp || towerFlags.type;
+  // segment switch the whole tower off). CP EMPTY GRID gets its own
+  // flag too: sharing WIPE's let an EMPTY GRID END inside a WIPE
+  // segment (or vice versa) switch the outer segment off early
+  // (30 mm of prime read as 20 mm). OR of the four.
+  const towerFlags = { wipe: false, emptyGrid: false, cp: false, type: false };
+  const inPrimeTower = () =>
+    towerFlags.wipe || towerFlags.emptyGrid || towerFlags.cp || towerFlags.type;
   let primeTowerMm = 0;
   const primeTowerMmByTool = {};
+  // Retract debt per tool, for E-only prime accounting below.
+  const retractDebtByTool = {};
+  let sourceM25Count = 0;
   const layers = []; // { index, z, line, timeSec, cumMm: {tool: mm} }
   const metadata = {};
   let toolchanges = 0;
@@ -196,13 +203,23 @@ export function parseGcode(text) {
     const st = toolState(currentTool);
     st.netMm += actual;
     if (st.netMm > st.peakMm) st.peakMm = st.netMm;
-    // E-only retract/unretract pairs straddle the tower boundary:
-    // counting the unretract inside credited ~10 mm of phantom
-    // tower filament per toolchange. Tower filament is laid down
-    // on XY moves; E-only moves are retract debt, not tower.
-    if (inPrimeTower() && actual !== 0 && dist > 0) {
-      primeTowerMm += actual;
-      primeTowerMmByTool[currentTool] = (primeTowerMmByTool[currentTool] || 0) + actual;
+    // E-only prime: a CP TOOLCHANGE prime can be a pure E move at
+    // the park position, so excluding every E-only move undercounts
+    // prime. But an E-only unretract straddling the tower boundary
+    // is retract debt being repaid, not new tower filament —
+    // counting it credited ~10 mm of phantom tower per toolchange.
+    // So E-only extrusion counts as prime only past the tool's
+    // outstanding retract debt; XY tower moves count signed as
+    // before (a wipe retract on an XY move nets off).
+    const debt = retractDebtByTool[currentTool] || 0;
+    if (actual < 0) retractDebtByTool[currentTool] = debt - actual;
+    else if (actual > 0) retractDebtByTool[currentTool] = Math.max(0, debt - actual);
+    if (inPrimeTower() && actual !== 0) {
+      const primeMm = dist > 0 ? actual : Math.max(0, actual - debt);
+      if (primeMm !== 0) {
+        primeTowerMm += primeMm;
+        primeTowerMmByTool[currentTool] = (primeTowerMmByTool[currentTool] || 0) + primeMm;
+      }
     }
   };
 
@@ -273,26 +290,32 @@ export function parseGcode(text) {
       if ((isLayerMarker(lc) || isBeforeMarker) && extrudedSinceLayerMarker) {
         extrudedSinceLayerMarker = false;
         layerIndex++;
-        // A new layer's segment type is unknown until its TYPE/FEATURE
-        // marker: leaving the TYPE tower flag set charged the next
-        // layer's first extrusion to the tower when a slicer emitted
-        // no segment marker for it. START/END segment systems
-        // (WIPE/CP) trust their own END markers instead.
-        towerFlags.type = false;
+        // No prime segment spans a layer boundary, and a START whose
+        // END is missing (truncated/custom G-code) must not charge
+        // every later layer to the tower (CP START without END read
+        // 30 mm of prime for 10 mm). Reset every flag; the new
+        // layer's own markers re-arm what applies.
+        towerFlags.wipe = towerFlags.emptyGrid = towerFlags.cp = towerFlags.type = false;
         snapshotLayer(i);
-      } else if (lc.startsWith("WIPE_TOWER_START") || lc.startsWith("CP EMPTY GRID START")) {
+      } else if (/^WIPE[ _]TOWER[ _]START\b/.test(lc)) {
         // Snapmaker Orca marks tower segments with WIPE_TOWER_START/END
         // (and CP EMPTY GRID for sparse-layer upkeep) instead of, or as
-        // well as, TYPE:Prime tower.
+        // well as, TYPE:Prime tower. Space/underscore spellings both
+        // occur (CP_TOOLCHANGE_START), so separators are flexible.
         towerFlags.wipe = true;
-      } else if (lc.startsWith("WIPE_TOWER_END") || lc.startsWith("CP EMPTY GRID END")) {
+      } else if (/^WIPE[ _]TOWER[ _]END\b/.test(lc)) {
         towerFlags.wipe = false;
-      } else if (lc.startsWith("CP TOOLCHANGE START")) {
+      } else if (/^CP[ _]EMPTY[ _]GRID[ _]START\b/.test(lc)) {
+        towerFlags.emptyGrid = true;
+      } else if (/^CP[ _]EMPTY[ _]GRID[ _]END\b/.test(lc)) {
+        towerFlags.emptyGrid = false;
+      } else if (/^CP[ _]TOOLCHANGE[ _]START\b/.test(lc)) {
         // Snorca primes the incoming filament inside CP TOOLCHANGE
         // segments (~prime_volume per change); missing these read
-        // prime tower 1.2 g where the slicer says 2.25 g (Kuzuri).
+        // prime tower 1.2 g where the slicer says 2.25 g (Kuzuri) —
+        // still unconfirmed on the real file, see README.
         towerFlags.cp = true;
-      } else if (lc.startsWith("CP TOOLCHANGE END")) {
+      } else if (/^CP[ _]TOOLCHANGE[ _]END\b/.test(lc)) {
         towerFlags.cp = false;
       } else if (/^(?:TYPE|FEATURE):/.test(lc)) {
         // Prusa marks segments ";TYPE:Prime tower"; Orca/Bambu use
@@ -309,6 +332,11 @@ export function parseGcode(text) {
       }
     }
     if (!code) continue;
+    // Source-file M25 (owner reports it unsafe on the U1): counted
+    // here so the UI can warn, and commented out on export by
+    // insertPauses — SpoolRelay never adds a new M25, and must not
+    // silently pass an existing one through either.
+    if (/^M25(?![\d.])/.test(code)) sourceM25Count++;
 
     const toolMatch = code.match(TOOL_RE);
     if (toolMatch) {
@@ -485,49 +513,103 @@ export function parseGcode(text) {
   // (density 1.32, not PLA-default 1.24). A filament listed at 0 g
   // is unused and must stay out of the relay plan.
   const splitList = (v, sep) => v ? v.split(sep).map((x) => x.trim().replace(/^"|"$/g, "")) : [];
+  // Numeric footer lists: Orca separates with ", " and decimal
+  // points, but a decimal-comma locale writes "2,87" — splitting
+  // that on commas and summing read an 89 g job. ", " (or ";") is
+  // the list separator; a bare comma inside a token is a decimal
+  // comma. Without spaces, decimal points mark the list form
+  // ("1.32,1.26"); all-integer tokens pair up as decimal commas
+  // only when the expected count says so (colours/types length, or
+  // a single expected total).
+  const numericList = (v, expectedCount = null) => {
+    if (v === undefined || v === null || String(v).trim() === "") return [];
+    const raw = String(v).trim();
+    const toNum = (tok) => Number(tok.trim().replace(/^"|"$/g, "").replace(",", "."));
+    if (/[,;]\s/.test(raw) || raw.includes(";")) {
+      return raw.split(/;\s*|,\s+/).filter((x) => x.trim() !== "").map(toNum);
+    }
+    const parts = raw.split(",").map((x) => x.trim());
+    if (parts.length === 1) return [toNum(parts[0])];
+    if (parts.some((p) => p.includes("."))) return parts.map(Number);
+    if (expectedCount === 1 && parts.length === 2) return [Number(parts.join("."))];
+    if (expectedCount && parts.length === 2 * expectedCount &&
+        parts.every((p) => /^[+-]?\d+$/.test(p))) {
+      const out = [];
+      for (let i = 0; i < parts.length; i += 2) out.push(Number(parts[i] + "." + parts[i + 1]));
+      return out;
+    }
+    return parts.map(Number);
+  };
   const colours = splitList(metadata["filament_colour"] || metadata["extruder_colour"], ";");
   const types = splitList(metadata["filament_type"], ";");
-  const densities = splitList(metadata["filament_density"], ",").map(Number);
-  const slicerGrams = splitList(metadata["filament used [g]"], ",").map(Number);
-  const slicerMm = splitList(metadata["filament used [mm]"], ",").map(Number);
+  const filamentCount = Math.max(colours.length, types.length) || null;
+  const densities = numericList(metadata["filament_density"], filamentCount);
+  const slicerGrams = numericList(metadata["filament used [g]"], filamentCount);
+  const slicerMm = numericList(metadata["filament used [mm]"], filamentCount);
   const settingCount = Math.max(colours.length, types.length, slicerGrams.length);
   for (let t = 0; t < settingCount; t++) toolState(t);
   const toolList = [...tools.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([tool, s]) => {
       const filamentMm = Math.max(0, s.peakMm);
-      const sg = Number.isFinite(slicerGrams[tool]) ? slicerGrams[tool] : null;
+      // A negative footer figure is corrupt, not data: treat as absent.
+      const sg = Number.isFinite(slicerGrams[tool]) && slicerGrams[tool] >= 0
+        ? slicerGrams[tool] : null;
       return {
         tool, filamentMm, changes: s.changes, tempC: s.tempC,
         color: colours[tool] || null,
         materialType: types[tool] || null,
         density: densities[tool] > 0 ? densities[tool] : null,
         slicerGrams: sg,
-        slicerMm: Number.isFinite(slicerMm[tool]) ? slicerMm[tool] : null,
-        used: sg !== null ? sg > 0 : filamentMm > 0,
+        slicerMm: Number.isFinite(slicerMm[tool]) && slicerMm[tool] >= 0 ? slicerMm[tool] : null,
+        // 0 g listed = unused, UNLESS the file plainly extrudes on
+        // that tool (>10 mm cannot round to 0.00 g): a T4 with large
+        // extrusion and 0 g in the footer was dropped from the
+        // whole-job total. Real extrusion wins over a stale 0.
+        used: sg !== null ? (sg > 0 || filamentMm > 10) : filamentMm > 0,
       };
     });
 
   // Slicer-reported totals win over our parsed sums where the footer
   // carries them (Kuzuri, 18 Dec: displayed total 2.4 g vs slicer
-  // 2.87 g — the T4+ filament was excluded from the T0–T3 sum, and
-  // prime tower read 1.2 g vs the slicer's 2.25 g). Values may be a
-  // single number or a per-filament list; sum either form.
+  // 2.87 g — the T4+ filament was excluded from the T0–T3 sum).
+  // Values may be a single number or a per-filament list; sum
+  // either form. But the footer is not trusted blindly: negative
+  // entries, a total below the per-filament sum, or a prime figure
+  // above the job total are corrupt/stale, so the figure is dropped
+  // (null) and the UI falls back to parsed sums. An explicit prime
+  // 0 is kept as 0 — it is data, not absence.
+  // NOTE: no Snorca trailer we have seen carries a prime-tower
+  // grams key (likely total only), so slicerPrimeTowerGrams is
+  // normally null and the displayed prime is the parsed segment
+  // sum — unproven against Kuzuri's 2.25 g until his file confirms.
   const metaGrams = (keys) => {
     for (const k of keys) {
       if (metadata[k] === undefined) continue;
-      const vals = splitList(metadata[k], ",").map(Number).filter(Number.isFinite);
-      if (vals.length) return vals.reduce((s, v) => s + v, 0);
+      const vals = numericList(metadata[k], 1);
+      if (!vals.length || vals.some((x) => !Number.isFinite(x) || x < 0)) return null;
+      return vals.reduce((s, v) => s + v, 0);
     }
     return null;
   };
-  const slicerTotalGrams = metaGrams(["total filament used [g]"]);
-  const slicerPrimeTowerGrams = metaGrams([
+  const perFilamentSum = toolList.reduce((s, t) => s + (t.slicerGrams || 0), 0);
+  let slicerTotalGrams = metaGrams(["total filament used [g]"]);
+  if (slicerTotalGrams !== null &&
+      (slicerTotalGrams < perFilamentSum - 0.05 ||
+       (slicerTotalGrams === 0 && toolList.some((t) => t.filamentMm > 10)))) {
+    slicerTotalGrams = null;
+  }
+  let slicerPrimeTowerGrams = metaGrams([
     "prime tower filament used [g]", "wipe tower filament used [g]",
     "filament used for prime tower [g]", "filament used for wipe tower [g]",
     "prime tower used [g]", "wipe tower used [g]",
     "total prime tower filament used [g]", "total wipe tower filament used [g]",
   ]);
+  const jobTotalForPrime = slicerTotalGrams ?? (perFilamentSum > 0 ? perFilamentSum : null);
+  if (slicerPrimeTowerGrams !== null && jobTotalForPrime !== null &&
+      slicerPrimeTowerGrams > jobTotalForPrime + 0.05) {
+    slicerPrimeTowerGrams = null;
+  }
 
   return {
     lines: lines.length,
@@ -537,6 +619,7 @@ export function parseGcode(text) {
     timeSec,
     slicerTotalGrams,
     slicerPrimeTowerGrams,
+    sourceM25Count,
     primeTowerMm: Math.max(0, primeTowerMm),
     primeTowerMmByTool: Object.fromEntries(
       Object.entries(primeTowerMmByTool).map(([t, mm]) => [t, Math.max(0, mm)])
@@ -577,6 +660,10 @@ export function filamentWarnings(parsed) {
   const unused = (parsed.tools || []).filter((t) => !t.used && t.slicerGrams === 0);
   if (unused.length) warnings.push(
     `${unused.map((t) => "T" + t.tool).join(", ")} listed at 0 g by the slicer — marked unused and excluded from the relay plan.`);
+  if (parsed.sourceM25Count > 0) warnings.push(
+    `This source file contains ${parsed.sourceM25Count} M25 command${parsed.sourceM25Count > 1 ? "s" : ""}, ` +
+    `which a U1 owner reports is not safe on the U1. SpoolRelay does not add new M25, and exported ` +
+    `G-code comments the existing M25 out instead of passing it through — check that pause was not intentional.`);
   return warnings;
 }
 
@@ -986,6 +1073,11 @@ export function insertPauses(text, pauses, { command = "PAUSE" } = {}) {
   // M25 is deliberately NOT offered: a U1 owner (Kuzuri, 18 Dec)
   // reports it is not safe on the U1. Anything unlisted falls back
   // to Klipper PAUSE rather than writing an unvetted command.
+  // SpoolRelay never adds a new M25 — and an M25 already in the
+  // source file is commented out on export (with a note), not
+  // passed through silently. Only a bare M25 command at line start
+  // (optional N-number/checksum) is touched; M117 text or comments
+  // mentioning M25, and M250+, are left alone.
   const safeCommand = ["PAUSE", "M600"].includes(command) ? command : "PAUSE";
   const cleanLabel = (label) => String(label ?? "spare spool").replace(/[\r\n;]+/g, " ").replace(/\s+/g, " ").trim() || "spare spool";
   const byLine = new Map();
@@ -1013,15 +1105,22 @@ export function insertPauses(text, pauses, { command = "PAUSE" } = {}) {
           ? p.physicalHead : null;
         const where = head ? `Head ${head} (T${p.tool})` : `toolhead T${p.tool}`;
         out.push(
-          `; --- U1 SpoolRelay: T${p.tool} spool relay before layer ${p.layer} ---`,
+          `; --- U1 SpoolRelay: ${where} spool relay before layer ${p.layer} ---`,
           `; Load spare spool "${label}" on ${where}, then resume.`,
-          `M117 Relay ${head ? "Head " + head : "T" + p.tool}: load ${label}`.slice(0, 60),
+          `M117 Relay ${head ? `Head ${head} (T${p.tool})` : "T" + p.tool}: load ${label}`.slice(0, 60),
           safeCommand,
           `; --- end SpoolRelay pause ---`
         );
       }
     }
-    if (i < lines.length) out.push(lines[i]);
+    if (i < lines.length) {
+      const line = lines[i];
+      if (/^\s*(?:N\d+\s*)?M25(?![\d.])/i.test(line)) {
+        out.push(`; SpoolRelay removed source M25 (reported not safe on the U1): ${line.trim()}`);
+      } else {
+        out.push(line);
+      }
+    }
   }
   return out.join("\n");
 }

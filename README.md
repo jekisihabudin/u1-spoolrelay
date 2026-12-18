@@ -33,9 +33,12 @@ and turns leftover spools from a liability into a plan.
    Each relay swap also reserves an estimated firmware purge of ~180 mm of the new spool
    (~0.54 g PLA, owner-reported — see Honest limits), so a spare that only just covers the
    deficit on paper is not called feasible.
-4. **Exports** pause-ready G-code (`PAUSE` / `M600`, your choice; `M25` is not offered — a U1 owner reports it is not safe on the U1) with an `M117` prompt
-   naming the spool to load, inserted *before* the layer in which capacity runs out — never
-   mid-extrusion — plus a Markdown job sheet.
+4. **Exports** pause-ready G-code (`PAUSE` / `M600`, your choice; SpoolRelay does not add new
+   `M25` — a U1 owner reports it is not safe on the U1 — and an `M25` already in the source file
+   is commented out on export, with a warning) with an `M117` prompt naming the head and spool
+   to load, inserted *before* the layer in which capacity runs out — never mid-extrusion —
+   plus a Markdown job sheet. Picking the same physical head for two used filaments blocks
+   every export (G-code, job sheet and copied summary) until the picker is fixed.
 
 Everything runs locally in the browser. No account, no upload, works offline.
 
@@ -64,7 +67,7 @@ T1 and T3 both run dry, and a 2-colour coaster), and the same files live in
 ## Tests
 
 ```bash
-npm test             # 74 tests, node:test, zero dependencies
+npm test             # 82 tests, node:test, zero dependencies
 ```
 
 Covered: parser totals vs. the slicer metadata trailer, retraction cancellation, absolute-E/G92
@@ -81,6 +84,13 @@ the UI verdict never claiming success for a file that also extrudes on T4+ (outs
 and real Snapmaker Orca marker order from a U1 owner's file: duplicate layer markers
 (`;LAYER_CHANGE` + `;BEFORE/AFTER_LAYER_CHANGE`) count once, Klipper `M83` relative E
 survives `G90` toolchange blocks, and `; WIPE_TOWER_START/END` bounds the prime tower.
+Also covered: prime-segment nesting (`CP EMPTY GRID` inside `WIPE_TOWER` and vice versa),
+a missing segment END not leaking into later layers, underscore marker variants
+(`CP_TOOLCHANGE_START`), E-only prime past retract debt, footer validation (decimal-comma
+totals, negative/stale figures dropped, explicit prime 0 honoured, T4 extrusion with 0 g
+listed still counted), source-file `M25` commented out on export, and the UI blocking all
+exports on a duplicated physical head (including a ≤0.05 g filament) with the picker
+resetting on each new file.
 
 ## Honest limits
 
@@ -100,8 +110,13 @@ survives `G90` toolchange blocks, and `; WIPE_TOWER_START/END` bounds the prime 
   touchscreen may remap filaments to different physical heads (Fluidd reportedly does not, and
   T4+ there prints from head 1). Set each filament's physical head with the head picker — pause
   labels, the job sheet and exported G-code then name that head — and verify the mapping before
-  printing. Displayed filament total is the whole job (slicer footer total when present, T4+
-  included), not just the planned T0–T3 sum. Real consumption also depends on
+  printing. Displayed filament total is the whole job (slicer footer total when present and
+  consistent with the per-filament sum, T4+ included; otherwise the parsed planned+T4+ sum),
+  not just the planned T0–T3 sum. Prime tower is a parsed estimate from the file's prime
+  segments (`WIPE_TOWER` / `CP EMPTY GRID` / `CP TOOLCHANGE` / `TYPE:`): no Snapmaker Orca
+  trailer we have seen carries a prime-tower grams figure (likely total only), so the prime
+  number is **not proven** against the slicer's own prime figure until an owner reruns a real
+  file and confirms it. Real consumption also depends on
   your purge/prime settings already being in the file (they are, if you sliced with them).
   Layer numbers are 1-based, matching slicer previews; a relay pauses before the layer in
   which the spool would run dry, so a few tenths of a gram may remain on the old spool.

@@ -910,7 +910,8 @@ test("head picker: physical head rides plan events and exported pause", () => {
   assert.equal(plan.headPlans[0].physicalHead, 3);
   const out = insertPauses("G1 X1\nG1 X2", plan.pauses);
   assert.match(out, /Load spare spool "Red spare" on Head 3 \(T1\)/);
-  assert.match(out, /M117 Relay Head 3: load Red spare/);
+  assert.match(out, /M117 Relay Head 3 \(T1\): load Red spare/);
+  assert.match(out, /U1 SpoolRelay: Head 3 \(T1\) spool relay before layer/);
   // Identity default and bogus picker values fall back safely.
   const plain = planRelay([{ ...heads[0], physicalHead: 99 }],
     [{ id: "s", label: "x", grams: 200, material: "PLA", color: "Red", tempC: 210 }]);
@@ -933,4 +934,96 @@ test("Kuzuri: CP TOOLCHANGE prime counts toward prime tower", () => {
     "; CP TOOLCHANGE START", "; WIPE_TOWER_END", "G1 X30 E10",
     "; CP TOOLCHANGE END", "G1 X40 E10"].join("\n");
   assert.equal(parseGcode(nested).primeTowerMm, 30);
+});
+
+test("prime: EMPTY GRID nesting does not switch WIPE off (and vice versa)", () => {
+  // Shared wipe/empty-grid flag read 20 mm for 30 mm of prime.
+  const wipeOuter = ["M83", ";LAYER_CHANGE",
+    "; WIPE_TOWER_START", "G1 X10 E10",
+    "; CP EMPTY GRID START", "G1 X20 E10",
+    "; CP EMPTY GRID END", "G1 X30 E10",
+    "; WIPE_TOWER_END", "G1 X40 E10"].join("\n");
+  assert.equal(parseGcode(wipeOuter).primeTowerMm, 30);
+  const gridOuter = ["M83", ";LAYER_CHANGE",
+    "; CP EMPTY GRID START", "G1 X10 E10",
+    "; WIPE_TOWER_START", "G1 X20 E10",
+    "; WIPE_TOWER_END", "G1 X30 E10",
+    "; CP EMPTY GRID END", "G1 X40 E10"].join("\n");
+  assert.equal(parseGcode(gridOuter).primeTowerMm, 30);
+});
+
+test("prime: missing END does not leak into later layers", () => {
+  for (const start of ["; CP TOOLCHANGE START", "; WIPE_TOWER_START", "; CP EMPTY GRID START"]) {
+    const g = ["M83", ";LAYER_CHANGE", start, "G1 X10 E10",
+      ";LAYER_CHANGE", "G1 X20 E10",
+      ";LAYER_CHANGE", "G1 X30 E10"].join("\n");
+    assert.equal(parseGcode(g).primeTowerMm, 10, start);
+  }
+});
+
+test("prime: underscore CP_TOOLCHANGE variant and E-only prime count", () => {
+  const g = ["M83", ";LAYER_CHANGE", "T1",
+    "; CP_TOOLCHANGE_START", "G1 E12",
+    "; CP_TOOLCHANGE_END", "G1 X10 E5"].join("\n");
+  assert.equal(parseGcode(g).primeTowerMm, 12);
+  // E-only prime past retract debt counts; the deretract repaying
+  // the debt does not (boundary phantom stays excluded).
+  const debt = ["M83", ";LAYER_CHANGE", "G1 E-10",
+    "; CP TOOLCHANGE START", "G1 E10", "G1 E7",
+    "; CP TOOLCHANGE END", "G1 X10 E5"].join("\n");
+  assert.equal(parseGcode(debt).primeTowerMm, 7);
+});
+
+test("footer: decimal comma, negatives, and inconsistent totals are handled", () => {
+  const comma = parseGcode(["M83", ";LAYER_CHANGE", "G1 X10 E100",
+    "; total filament used [g] = 2,87"].join("\n"));
+  assert.equal(comma.slicerTotalGrams, 2.87); // not 2 + 87 = 89
+  const perFilament = parseGcode([
+    "; filament_colour = #FFFFFF;#FEC600",
+    "; filament used [g] = 1,41, 0,85",
+    "M83", ";LAYER_CHANGE", "G1 X10 E100"].join("\n"));
+  assert.deepEqual(perFilament.tools.slice(0, 2).map((t) => t.slicerGrams), [1.41, 0.85]);
+  // Negative entries are corrupt: figure dropped, never summed.
+  assert.equal(parseGcode("M83\n;LAYER_CHANGE\nG1 X10 E100\n; total filament used [g] = -5").slicerTotalGrams, null);
+  assert.equal(parseGcode("M83\n;LAYER_CHANGE\nG1 X10 E100\n; prime tower filament used [g] = -1").slicerPrimeTowerGrams, null);
+  const negTool = parseGcode("M83\n;LAYER_CHANGE\nG1 X10 E100\n; filament used [g] = -2, 1.00");
+  assert.equal(negTool.tools[0].slicerGrams, null);
+  // Total below the per-filament sum is stale: dropped for fallback.
+  const stale = parseGcode(["M83", ";LAYER_CHANGE", "G1 X10 E100",
+    "; filament used [g] = 10.00, 5.00",
+    "; total filament used [g] = 3.00"].join("\n"));
+  assert.equal(stale.slicerTotalGrams, null);
+  // Explicit prime 0 is kept; prime above the job total is dropped.
+  assert.equal(parseGcode("M83\n;LAYER_CHANGE\nG1 X10 E100\n; prime tower filament used [g] = 0").slicerPrimeTowerGrams, 0);
+  const primeTooBig = parseGcode(["M83", ";LAYER_CHANGE", "G1 X10 E100",
+    "; total filament used [g] = 2.87",
+    "; prime tower filament used [g] = 9.99"].join("\n"));
+  assert.equal(primeTooBig.slicerPrimeTowerGrams, null);
+});
+
+test("footer: T4 with large extrusion but 0 g listed still counts as used", () => {
+  const p = parseGcode(["M83", ";LAYER_CHANGE",
+    "T0", "G1 X10 E100",
+    "T4", "G1 X20 E10000",
+    "; filament used [g] = 0.30, 0, 0, 0, 0"].join("\n"));
+  const t4 = p.tools.find((t) => t.tool === 4);
+  assert.equal(t4.used, true);
+  assert.ok(t4.filamentMm > 10);
+  // A truly unused 0 g filament (no extrusion) stays unused.
+  assert.equal(p.tools.find((t) => t.tool === 1).used, false);
+});
+
+test("M25 in the source file is commented out on export, not passed through", async () => {
+  const { filamentWarnings } = await import("../assets/core.js");
+  const src = ["G1 X1", "M25", "m25 ; pause", "N10 M25 *45",
+    "M250 S1", "M117 M25 mentioned", "; M25 in a comment", "G1 X2"].join("\n");
+  const out = insertPauses(src, [{ tool: 1, spareLabel: "spare", layer: 1, line: 0 }], { command: "M25" });
+  assert.ok(!/^\s*(?:N\d+\s*)?M25(?![\d.])/im.test(out), out);
+  assert.match(out, /SpoolRelay removed source M25/);
+  assert.match(out, /^M250 S1$/m);          // different command, untouched
+  assert.match(out, /^M117 M25 mentioned$/m); // display text, untouched
+  assert.match(out, /^PAUSE$/m);              // requested M25 falls back
+  const p = parseGcode("M83\n;LAYER_CHANGE\nG1 X10 E10\nM25\nM25");
+  assert.equal(p.sourceM25Count, 2);
+  assert.ok(filamentWarnings(p).some((w) => /does not add new M25/.test(w)));
 });

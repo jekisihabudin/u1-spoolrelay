@@ -10,12 +10,54 @@ const el = (id) => (els[id] ??= {
   value: id === "opt-price" ? "0" : id === "opt-command" ? "PAUSE" : "",
   addEventListener(ev, fn) { this.handlers[ev] = fn; },
 });
+// Head-picker inputs, downloads, alerts and clipboard are recorded
+// so export-blocking behaviour can be tested through the real UI
+// handlers, not by poking app state.
+let headEls = [];
+const tagEls = {};
+const downloads = [];
+const alerts = [];
+const clipboardWrites = [];
+globalThis.alert = (msg) => alerts.push(String(msg));
+Object.defineProperty(globalThis, "navigator", {
+  value: { clipboard: { writeText: async (t) => clipboardWrites.push(t) } },
+  configurable: true,
+});
+URL.createObjectURL = (blob) => { downloads.blob = blob; return "blob:stub"; };
+URL.revokeObjectURL = () => {};
 globalThis.document = {
   getElementById: el,
-  querySelectorAll: () => [],
-  createElement: () => ({}),
+  querySelectorAll: (sel) => {
+    if (sel !== "[data-head]") return [];
+    const html = el("heads").innerHTML;
+    headEls = [...html.matchAll(/data-head="(\d+)" data-field="(\w+)"(?: value="([^"]*)")?/g)]
+      .map((m) => {
+        const ahead = html.slice(m.index, m.index + 600);
+        const selected = ahead.match(/<option value="([^"]*)" selected>/) ||
+          ahead.match(/<option selected>([^<]*)<\/option>/);
+        return {
+          dataset: { head: m[1], field: m[2] },
+          value: m[3] ?? selected?.[1] ?? "",
+          handlers: {},
+          addEventListener(ev, fn) { this.handlers[ev] = fn; },
+        };
+      });
+    return headEls;
+  },
+  querySelector: (sel) => {
+    const m = sel.match(/data-tag="(\d+)"/);
+    return m ? (tagEls[m[1]] ??= { style: {}, textContent: "" }) : null;
+  },
+  createElement: () => ({ click() { downloads.push(this); } }),
 };
 globalThis.addEventListener = () => {};
+
+function setPhysicalHead(tool, head) {
+  const input = headEls.find((e) => e.dataset.head === String(tool) && e.dataset.field === "physicalHead");
+  assert.ok(input, `physical-head picker for T${tool}`);
+  input.value = String(head);
+  input.handlers.input();
+}
 await import("../assets/app.js");
 
 async function load(name, text) {
@@ -127,4 +169,79 @@ test("Kuzuri: filament total includes T4+ and head picker renders", async () => 
   assert.match(el("heads").innerHTML, /Physical head/);
   assert.match(el("heads").innerHTML, /<option value="3" selected>Head 3<\/option>/);
   assert.match(el("head-cards").innerHTML, /Head 1 \(T0\)/);
+});
+
+test("duplicate head blocks G-code, job sheet and copy; reset on new file", async () => {
+  // T1 needs only 0.03 g: a tiny filament on a duplicated head must
+  // still block, not slip under a 0.05 g threshold.
+  const gcode = [
+    "; filament used [g] = 3.00, 0.03, 0, 0",
+    "M83", ";LAYER_CHANGE",
+    "T0", "G1 X10 Y10 E1000 F1800",
+    "T1", "G1 X20 Y10 E10 F1800",
+  ].join("\n");
+  await load("dup.gcode", gcode);
+  assert.match(el("heads").innerHTML, />Head 2 \(T1\)</); // chip names picked head
+  setPhysicalHead(1, 1);
+  assert.equal(tagEls[1].textContent, "Head 1 (T1)"); // chip follows picker
+  assert.match(el("verdict").innerHTML, /same physical head \(Head 1\)/);
+  downloads.length = 0; alerts.length = 0; clipboardWrites.length = 0;
+  el("btn-export-gcode").handlers.click();
+  el("btn-export-sheet").handlers.click();
+  await el("btn-copy").handlers.click({ target: { textContent: "" } });
+  assert.equal(downloads.length, 0, "no G-code or job sheet download");
+  assert.equal(clipboardWrites.length, 0, "nothing copied");
+  assert.equal(alerts.length, 3);
+  for (const a of alerts) {
+    assert.match(a, /same physical head \(Head 1\)/);
+    assert.doesNotMatch(a, /No plannable/); // alert names the real reason
+  }
+  // Fixing the picker unblocks every export path.
+  setPhysicalHead(1, 2);
+  el("btn-export-sheet").handlers.click();
+  await el("btn-copy").handlers.click({ target: { textContent: "" } });
+  assert.equal(downloads.length, 1);
+  assert.equal(clipboardWrites.length, 1);
+  assert.match(clipboardWrites[0], /Head 2 \(T1\)/);
+  // A new file resets the picker to identity: no carried duplicate.
+  setPhysicalHead(1, 1);
+  assert.match(el("verdict").innerHTML, /same physical head/);
+  await load("dup2.gcode", gcode);
+  assert.doesNotMatch(el("verdict").innerHTML, /same physical head/);
+  assert.match(el("heads").innerHTML, />Head 2 \(T1\)</);
+  downloads.length = 0;
+  el("btn-export-gcode").handlers.click();
+  assert.equal(downloads.length, 1);
+});
+
+test("total falls back to planned+T4+ without footer; prime 0 honoured", async () => {
+  const base = [
+    "; filament used [g] = 1.41, 0.85, 0.20, 0.00, 0.41",
+    "M83", ";LAYER_CHANGE",
+    "T0", "G1 X10 Y10 E100 F1800",
+    "T4", "G1 X20 Y10 E100 F1800",
+  ];
+  await load("no-footer-total.gcode", base.join("\n"));
+  assert.match(el("job-stats").innerHTML, /2\.87 g \(incl\. T4\+; T0–T3 planned 2\.46 g\)/);
+  assert.match(el("job-stats").innerHTML, /Prime tower \(parsed est\.\)/);
+  // Explicit footer prime 0 wins over a parsed prime segment.
+  await load("prime-zero.gcode", [
+    ...base.slice(0, 3),
+    "; CP TOOLCHANGE START", "G1 X15 Y10 E1000 F1800", "; CP TOOLCHANGE END",
+    ...base.slice(3),
+    "; prime tower filament used [g] = 0",
+  ].join("\n"));
+  assert.match(el("job-stats").innerHTML, /Prime tower \(slicer footer\)/);
+  assert.match(el("job-stats").innerHTML, /<b>0\.00 g<\/b>Prime tower/);
+  // Decimal-comma footer total reads 2.87 g, not 89 g.
+  await load("decimal-comma.gcode", [...base, "; total filament used [g] = 2,87"].join("\n"));
+  assert.match(el("job-stats").innerHTML, /2\.87 g \(incl\. T4\+/);
+  assert.doesNotMatch(el("job-stats").innerHTML, /89\.00 g/);
+  // Footer total far below the planned sum is ignored with a warning.
+  await load("stale-total.gcode", [
+    "M83", ";LAYER_CHANGE", "T0", "G1 X10 Y10 E10000 F1800",
+    "; total filament used [g] = 2.87",
+  ].join("\n"));
+  assert.doesNotMatch(el("job-stats").innerHTML, /<b>2\.87 g<\/b>Filament total/);
+  assert.match(el("warnings").innerHTML, /footer total \(2\.87 g\) is below the planned/);
 });
