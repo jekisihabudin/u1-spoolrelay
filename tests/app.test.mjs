@@ -52,6 +52,12 @@ globalThis.document = {
 };
 globalThis.addEventListener = () => {};
 
+function setRemaining(tool, grams) {
+  const input = headEls.find((e) => e.dataset.head === String(tool) && e.dataset.field === "remainingGrams");
+  assert.ok(input, `remaining-grams input for T${tool}`);
+  input.value = String(grams);
+  input.handlers.input();
+}
 function setPhysicalHead(tool, head) {
   const input = headEls.find((e) => e.dataset.head === String(tool) && e.dataset.field === "physicalHead");
   assert.ok(input, `physical-head picker for T${tool}`);
@@ -67,8 +73,9 @@ async function load(name, text) {
   return el("verdict");
 }
 
-test("verdict never claims success when the file also extrudes on T4+", async () => {
-  // T0 needs a covered ~0.3 g; T4 extrudes ~300 g the planner ignores.
+test("verdict never claims success while T4+ is unassigned", async () => {
+  // T0 needs a covered ~0.3 g; T4 extrudes ~300 g and starts
+  // unassigned (firmware maps T4-T31 to a head at print start).
   const v = await load("t4.gcode", [
     "M83", "M104 S210 T0", "M104 S210 T4", ";LAYER_CHANGE",
     "T0", "G1 X10 Y10 E100 F1800",
@@ -76,9 +83,24 @@ test("verdict never claims success when the file also extrudes on T4+", async ()
     ";LAYER_CHANGE", "T4", "G1 X30 Y10 E50000 F1800",
   ].join("\n"));
   assert.equal(v.className, "bad");
-  assert.match(v.innerHTML, /T4/);
+  assert.match(v.innerHTML, /T4 has no physical head picked/);
   assert.match(v.innerHTML, /NOT covered/);
   assert.doesNotMatch(v.innerHTML, /✅|No relays needed|Every loaded spool covers/);
+  // T4 gets its own picker row, starting unassigned, and export blocks.
+  assert.match(el("heads").innerHTML, /data-head="4" data-field="physicalHead"><option value="" selected>Unassigned<\/option>/);
+  assert.match(el("warnings").innerHTML, /T4 unassigned/);
+  downloads.length = 0; alerts.length = 0;
+  el("btn-export-gcode").handlers.click();
+  assert.equal(downloads.length, 0);
+  assert.match(alerts[0], /T4 has no physical head picked/);
+  // Picking a head plans T4 (here: still infeasible, ~300 g short)
+  // and unblocks export; the verdict no longer says unassigned.
+  setPhysicalHead(4, 2);
+  assert.doesNotMatch(el("verdict").innerHTML, /no physical head picked/);
+  assert.match(el("verdict").innerHTML, /cannot finish/);
+  assert.match(el("head-cards").innerHTML, /Head 2 \(T4\)/);
+  el("btn-export-gcode").handlers.click();
+  assert.equal(downloads.length, 1);
 });
 
 test("file extruding only on T4+ is not reported as 'no extrusion'", async () => {
@@ -86,7 +108,7 @@ test("file extruding only on T4+ is not reported as 'no extrusion'", async () =>
     "M83", ";LAYER_CHANGE", "T4", "G1 X20 Y10 E50000 F1800",
   ].join("\n"));
   assert.equal(v.className, "bad");
-  assert.match(v.innerHTML, /only on T4/);
+  assert.match(v.innerHTML, /T4 has no physical head picked/);
   assert.doesNotMatch(v.innerHTML, /No extrusion found/);
 });
 
@@ -139,18 +161,21 @@ test("empty purge field keeps the estimate; explicit 0 disables it", async () =>
   // T1 needs ~60 g, 38 g loaded, orange spare covers the deficit, so a
   // relay pause exists and the purge warning must show. The stub's
   // opt-purge value is "" (field cleared mid-retype): that must fall
-  // back to the ~180 mm estimate, not silently become 0 = no purge.
+  // back to the firmware v2.2.0 lengths, not silently become 0.
   el("opt-purge").value = "";
   await load("purge.gcode", [
     "M83", ";LAYER_CHANGE", "T1", "G1 X10 Y10 E10000 F1800",
     ";LAYER_CHANGE", "T1", "G1 X10 Y20 E10000 F1800",
   ].join("\n"));
-  assert.match(el("warnings").innerHTML, /estimated firmware purge of ~180 mm/);
-  assert.match(el("pause-table").innerHTML, /Est\. purge/);
+  assert.match(el("warnings").innerHTML, /firmware v2\.2\.0 source, not yet weighed/);
+  assert.match(el("warnings").innerHTML, /20 mm first-use pre-extrude/);
+  assert.match(el("warnings").innerHTML, /30 mm unload off the old spool/);
+  assert.match(el("warnings").innerHTML, /~130 mm purge/);
+  assert.match(el("pause-table").innerHTML, /Est\. purge \(new spool\)/);
   // Explicit 0 is the documented opt-out: warning and charge vanish.
   el("opt-purge").value = "0";
   el("opt-purge").handlers.input();
-  assert.doesNotMatch(el("warnings").innerHTML, /estimated firmware purge/);
+  assert.doesNotMatch(el("warnings").innerHTML, /firmware v2\.2\.0/);
   el("opt-purge").value = "";
 });
 
@@ -164,11 +189,14 @@ test("Kuzuri: filament total includes T4+ and head picker renders", async () => 
     "T4", "G1 X20 Y10 E100 F1800",
   ].join("\n"));
   const stats = el("job-stats").innerHTML;
-  assert.match(stats, /2\.87 g \(incl\. T4\+; T0–T3 planned 2\.46 g\)/);
+  assert.match(stats, /2\.87 g \(incl\. T4\+; T0–T3 2\.46 g\)/);
   assert.match(stats, /2\.25 g/);
   assert.match(el("heads").innerHTML, /Physical head/);
   assert.match(el("heads").innerHTML, /<option value="3" selected>Head 3<\/option>/);
   assert.match(el("head-cards").innerHTML, /Head 1 \(T0\)/);
+  // T4 row present and unassigned until picked.
+  assert.match(el("heads").innerHTML, /data-head="4" data-field="physicalHead"><option value="" selected>Unassigned<\/option>/);
+  assert.match(el("verdict").innerHTML, /T4 has no physical head picked/);
 });
 
 test("duplicate head blocks G-code, job sheet and copy; reset on new file", async () => {
@@ -222,7 +250,7 @@ test("total falls back to planned+T4+ without footer; prime 0 honoured", async (
     "T4", "G1 X20 Y10 E100 F1800",
   ];
   await load("no-footer-total.gcode", base.join("\n"));
-  assert.match(el("job-stats").innerHTML, /2\.87 g \(incl\. T4\+; T0–T3 planned 2\.46 g\)/);
+  assert.match(el("job-stats").innerHTML, /2\.87 g \(incl\. T4\+; T0–T3 2\.46 g\)/);
   assert.match(el("job-stats").innerHTML, /Prime tower \(parsed est\.\)/);
   // Explicit footer prime 0 wins over a parsed prime segment.
   await load("prime-zero.gcode", [
@@ -285,4 +313,40 @@ test("stale footer total far above the per-filament sum falls back with a warnin
   ].join("\n"));
   assert.doesNotMatch(el("job-stats").innerHTML, /<b>0\.00 g<\/b>Filament total/);
   assert.match(el("warnings").innerHTML, /footer total \(0\.00 g\) contradicts the extrusion/);
+});
+
+test("assigned T4 is planned and its pause prompt names the picked head", async () => {
+  await load("t4-assigned.gcode", [
+    "; filament_colour = #FFFFFF;#FEC600;#000000;#00C1AE;#FF7A00",
+    "; filament_type = PLA;PLA;PLA;PLA;PLA",
+    "; filament used [g] = 1.00, 0, 0, 0, 60.00",
+    "M83", "M104 S210 T0", "M104 S215 T4", ";LAYER_CHANGE",
+    "T0", "G1 X10 Y10 E100 F1800",
+    "T4", "G1 X20 Y10 E10000 F1800",
+    ";LAYER_CHANGE", "T4", "G1 X30 Y10 E10000 F1800",
+  ].join("\n"));
+  // Unassigned first: warned, not planned, no pause for T4.
+  assert.match(el("verdict").innerHTML, /T4 has no physical head picked/);
+  setRemaining(4, 20);
+  setPhysicalHead(4, 2);
+  assert.doesNotMatch(el("verdict").innerHTML, /no physical head picked/);
+  assert.match(el("pause-table").innerHTML, /Head 2 \(T4\)/);
+  assert.match(el("head-cards").innerHTML, /Head 2 \(T4\)/);
+  // Exported pause names the picked head; M600 is offered, M25 is not.
+  el("opt-command").value = "M600";
+  downloads.length = 0;
+  el("btn-export-gcode").handlers.click();
+  assert.equal(downloads.length, 1);
+  const out = await downloads.blob.text();
+  assert.match(out, /M117 Relay Head 2 \(T4\): load/);
+  assert.match(out, /^M600$/m);
+  assert.doesNotMatch(out, /^M25$/m);
+  el("opt-command").value = "PAUSE";
+  // Job sheet carries the spool attribution, honestly labelled.
+  clipboardWrites.length = 0;
+  await el("btn-copy").handlers.click({ target: { textContent: "" } });
+  assert.match(clipboardWrites[0], /Head 2 \(T4\)/);
+  assert.match(clipboardWrites[0], /purge off the new spool/);
+  assert.match(clipboardWrites[0], /unload off the old spool/);
+  assert.match(clipboardWrites[0], /not hardware-validated/);
 });

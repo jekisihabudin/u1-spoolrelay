@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import {
   parseGcode, consumptionCurve, runoutPoint, planRelay, insertPauses,
   mmToGrams, compatibility, formatDuration, FIRMWARE_PURGE_MM_PER_SWAP,
+  FIRST_USE_PRE_EXTRUDE_MM, UNLOAD_MM_PER_SWAP,
 } from "../assets/core.js";
 
 const sample4 = readFileSync(new URL("../samples/sample-4color-dragon-egg.gcode", import.meta.url), "utf8");
@@ -87,7 +88,10 @@ test("planner reports infeasible when spares cannot cover the deficit", () => {
     { id: "a", label: "tiny", grams: 20, material: "PLA", color: "Orange", tempC: 210 },
   ]);
   assert.equal(plan.feasible, false);
-  assert.ok(Math.abs(plan.uncoveredGrams - (70 + mmToGrams(FIRMWARE_PURGE_MM_PER_SWAP))) < 1e-9);
+  // Need includes the 20 mm first-use pre-extrude; the pause strands
+  // ~0.94 g of tail (which pays the 30 mm unload), so uncovered is
+  // 71 g + the 130 mm new-spool purge.
+  assert.ok(Math.abs(plan.uncoveredGrams - (71 + mmToGrams(FIRMWARE_PURGE_MM_PER_SWAP))) < 1e-9);
 });
 
 test("strict colour mode rejects mismatched spares", () => {
@@ -232,8 +236,9 @@ test("planner stays fast when every head is short and spares are tiny", () => {
   // the UI on every keystroke. Each head's layers consume 10 g, so a
   // 1 g spare empties inside the first layer it is loaded for and the
   // next relay would pause on the same line: only one 1 g spare per
-  // head can actually be loaded, each losing the firmware purge,
-  // leaving 4000 - 4*(1 - purge) g uncovered.
+  // head can actually be loaded, each losing the 130 mm new-spool
+  // purge plus the 30 mm unload shortfall (old spool empty at the
+  // top, no tail to pay it), leaving 3996 + 4*160mm-worth uncovered.
   const heads = [0, 1, 2, 3].map((tool) => head(tool, 1000, 0));
   const spares = Array.from({ length: 10 }, (_, i) => (
     { id: "s" + i, label: "sp" + i, grams: 1, material: "PLA", color: "Orange", tempC: 210 }));
@@ -241,7 +246,7 @@ test("planner stays fast when every head is short and spares are tiny", () => {
   const plan = planRelay(heads, spares);
   assert.ok(Date.now() - t0 < 1000, "planner must not freeze the UI");
   assert.equal(plan.totalPauses, 4);
-  assert.ok(Math.abs(plan.uncoveredGrams - (3996 + 4 * mmToGrams(FIRMWARE_PURGE_MM_PER_SWAP))) < 1e-9);
+  assert.ok(Math.abs(plan.uncoveredGrams - (3996 + 4 * mmToGrams(FIRMWARE_PURGE_MM_PER_SWAP + UNLOAD_MM_PER_SWAP))) < 1e-9);
 });
 
 test("standby temperature does not overwrite the printing temperature", () => {
@@ -441,7 +446,7 @@ test("planner survives NaN/Infinity grams without poisoning the plan", () => {
     [{ tool: 0, needGrams: 100, remainingGrams: NaN, material: "PLA", color: "Red", tempC: 210, curve }],
     [{ id: "s", label: "S", grams: 200, material: "PLA", color: "Red", tempC: 210 }],
   );
-  assert.equal(nanHead.headPlans[0].deficitGrams, 100); // NaN remaining = empty
+  assert.ok(Math.abs(nanHead.headPlans[0].deficitGrams - (100 + mmToGrams(FIRST_USE_PRE_EXTRUDE_MM))) < 1e-9); // NaN remaining = empty, need incl. first-use
   assert.equal(nanHead.feasible, true);
   assert.equal(nanHead.pauses.length, 1);
   const infSpare = planRelay(
@@ -477,7 +482,7 @@ test("planner strands the old spool tail: exact-deficit spare is not enough", ()
   ]);
   assert.equal(enough.feasible, true);
   assert.equal(enough.pauses[0].layer, 2);
-  assert.equal(enough.pauses[0].atGrams, 10); // consumed when the pause lands
+  assert.ok(Math.abs(enough.pauses[0].atGrams - (10 + mmToGrams(FIRST_USE_PRE_EXTRUDE_MM))) < 1e-9); // consumed (incl. first-use) when the pause lands
 });
 
 test("two spares pausing on the same line: only the last is ever loaded", () => {
@@ -496,7 +501,7 @@ test("two spares pausing on the same line: only the last is ever loaded", () => 
     { id: "b", label: "B60", grams: 60, material: "PLA", color: "Red", tempC: 210 },
   ]);
   assert.equal(plan.feasible, false);
-  assert.ok(Math.abs(plan.uncoveredGrams - (50 + mmToGrams(FIRMWARE_PURGE_MM_PER_SWAP))) < 1e-9, plan.uncoveredGrams);
+  assert.ok(Math.abs(plan.uncoveredGrams - (50 + mmToGrams(FIRMWARE_PURGE_MM_PER_SWAP + UNLOAD_MM_PER_SWAP))) < 1e-9, plan.uncoveredGrams); // + unload shortfall: old spool empty at the pause
   assert.equal(plan.totalPauses, 1);
 });
 
@@ -782,7 +787,7 @@ test("Kuzuri feedback: settings colours/types/density + slicer grams + unused", 
   assert.ok(filamentWarnings(p).some((w) => /T3.*unused/.test(w)));
 });
 
-test("5-colour file: T4 parsed, warned, not planned as a U1 head", async () => {
+test("5-colour file: T4 parsed and warned to pick its physical head", async () => {
   const { filamentWarnings } = await import("../assets/core.js");
   const g = ["M83", ";LAYER_CHANGE", "T4", "G1 X10 E100",
     "; filament used [g] = 1, 1, 1, 1, 2",
@@ -791,7 +796,7 @@ test("5-colour file: T4 parsed, warned, not planned as a U1 head", async () => {
   const p = parseGcode(g);
   assert.equal(p.tools.length, 5);
   assert.equal(p.tools[4].used, true);
-  assert.ok(filamentWarnings(p).some((w) => /T4/.test(w) && /head 1/.test(w)));
+  assert.ok(filamentWarnings(p).some((w) => /T4/.test(w) && /maps T4–T31/.test(w) && /unassigned/.test(w)));
 });
 
 test("park retract never deretracted still counts against the spool (Kuzuri 5-colour)", () => {
@@ -821,36 +826,67 @@ test("tool returning after a park retract only draws past its old peak", () => {
   assert.equal(p.tools.find((t) => t.tool === 0).filamentMm, 105);
 });
 
-test("firmware purge allowance: exact-deficit spare runs dry by the purge", () => {
-  // Owner-reported U1 purge ~180 mm (~0.54 g PLA) per swap (Kuzuri).
-  // Curve 0/50/100, 50 g loaded pauses before layer 2 with nothing
-  // stranded, so a 50 g spare is exactly the deficit on paper — but
-  // the purge eats ~0.54 g of it before printing resumes.
-  const curve = [0, 50, 100].map((grams, i) => ({
+test("firmware lengths: first-use on need, unload off old, purge off new", () => {
+  // Firmware v2.2.0 source lengths (not hardware-validated): 20 mm
+  // first-use pre-extrude once per filament, 30 mm unload off the
+  // old spool, ~130 mm purge off the new spool.
+  assert.equal(FIRST_USE_PRE_EXTRUDE_MM, 20);
+  assert.equal(UNLOAD_MM_PER_SWAP, 30);
+  assert.equal(FIRMWARE_PURGE_MM_PER_SWAP, 130);
+  const curve = Array.from({ length: 101 }, (_, l) => ({
+    layer: l + 1, line: l * 10, timeSec: l * 60, grams: l,
+  }));
+  const heads = [{ tool: 0, needGrams: 100, remainingGrams: 60, material: "PLA", color: "Red", tempC: 210, curve }];
+  const spare = (g) => [{ id: "s", label: "S" + g, grams: g, material: "PLA", color: "Red", tempC: 210 }];
+  // First-use belongs on the need from the start: a spool holding
+  // exactly the slicer grams does not cover the job.
+  const loadedExact = planRelay([{ ...heads[0], remainingGrams: 100 }], []);
+  assert.equal(loadedExact.feasible, false);
+  assert.ok(Math.abs(loadedExact.headPlans[0].needGrams - (100 + mmToGrams(20))) < 1e-9);
+  assert.ok(Math.abs(loadedExact.headPlans[0].firstUseGrams - mmToGrams(20)) < 1e-9);
+  const loaded = planRelay([{ ...heads[0], remainingGrams: 101 }], []);
+  assert.equal(loaded.feasible, true);
+  assert.equal(loaded.purgeGrams, 0); // no swap, no purge/unload
+  // Exact-deficit spare: pause strands ~0.94 g tail, which pays the
+  // 30 mm unload off the old spool; uncovered is the stranded gram
+  // plus the 130 mm purge off the new spool.
+  const exact = planRelay(heads, spare(40));
+  assert.equal(exact.feasible, false);
+  assert.ok(Math.abs(exact.uncoveredGrams - (1 + mmToGrams(130))) < 1e-9, exact.uncoveredGrams);
+  assert.ok(Math.abs(exact.purgeGrams - mmToGrams(130)) < 1e-9);
+  assert.ok(Math.abs(exact.pauses[0].unloadGrams - mmToGrams(30)) < 1e-9);
+  assert.equal(exact.pauses[0].unloadShortfallGrams, 0);
+  assert.ok(exact.warnings.some((w) => w.includes("firmware v2.2.0") &&
+    w.includes("not yet weighed") && w.includes("130 mm")));
+  assert.equal(planRelay(heads, spare(42)).feasible, true);
+  // Explicit 0 disables all firmware allowances (documented opt-out).
+  const off = planRelay(heads, spare(40), { purgeMmPerSwap: 0 });
+  assert.equal(off.feasible, true);
+  assert.equal(off.headPlans[0].firstUseGrams, 0);
+  assert.ok(!off.warnings.some((w) => w.includes("firmware v2.2.0")));
+  // Unload shortfall: old spool ends exactly at the pause point, so
+  // its tail cannot pay the 30 mm unload — that length is deducted
+  // from coverage on top of the 130 mm new-spool purge (160 mm
+  // total, plus the 20 mm first-use already in the need).
+  const coarse = [0, 50, 100].map((grams, i) => ({
     layer: i + 1, line: i * 10, timeSec: i * 60, grams,
   }));
-  const heads = [{ tool: 0, needGrams: 100, remainingGrams: 50, material: "PLA", color: "Red", tempC: 210, curve }];
-  const spare = (g) => [{ id: "s", label: "S" + g, grams: g, material: "PLA", color: "Red", tempC: 210 }];
-  const exact = planRelay(heads, spare(50));
-  assert.equal(exact.feasible, false);
-  assert.ok(Math.abs(exact.uncoveredGrams - mmToGrams(FIRMWARE_PURGE_MM_PER_SWAP)) < 1e-9);
-  assert.ok(Math.abs(exact.purgeGrams - mmToGrams(180)) < 1e-9);
-  assert.ok(exact.warnings.some((w) => w.includes("estimated firmware purge") && w.includes("not hardware-validated")));
-  // 1 g extra covers purge + deficit; disabling the allowance
-  // restores the old exact-deficit verdict.
-  assert.equal(planRelay(heads, spare(51)).feasible, true);
-  assert.equal(planRelay(heads, spare(50), { purgeMmPerSwap: 0 }).feasible, true);
-  // No swap, no purge: a loaded spool covering the job stays feasible.
-  const loaded = planRelay([{ ...heads[0], remainingGrams: 100 }], []);
-  assert.equal(loaded.feasible, true);
-  assert.equal(loaded.purgeGrams, 0);
+  const tailLess = planRelay(
+    [{ tool: 0, needGrams: 100, remainingGrams: 50 + mmToGrams(20), material: "PLA", color: "Red", tempC: 210, curve: coarse }],
+    spare(50));
+  assert.ok(Math.abs(tailLess.pauses[0].unloadShortfallGrams - mmToGrams(30)) < 1e-9);
+  assert.ok(Math.abs(tailLess.uncoveredGrams - mmToGrams(160)) < 1e-9, tailLess.uncoveredGrams);
+  // Unused filament gets no first-use pre-extrude.
+  const unused = planRelay([{ ...heads[0], needGrams: 0, remainingGrams: 0 }], []);
+  assert.equal(unused.headPlans[0].firstUseGrams, 0);
+  assert.equal(unused.feasible, true);
 });
 
 test("firmware purge is charged per swap and by length, not grams", () => {
-  // Two swaps reserve twice the purge; a denser spare reserves more
-  // grams for the same 180 mm.
-  const curve = [0, 40, 80, 120].map((grams, i) => ({
-    layer: i + 1, line: i * 10, timeSec: i * 60, grams,
+  // Two swaps reserve twice the new-spool purge; a denser spare
+  // reserves more grams for the same 130 mm.
+  const curve = Array.from({ length: 121 }, (_, l) => ({
+    layer: l + 1, line: l * 10, timeSec: l * 60, grams: l,
   }));
   const heads = [{ tool: 0, needGrams: 120, remainingGrams: 40, material: "PLA", color: "Red", tempC: 210, curve }];
   const two = planRelay(heads, [
@@ -858,12 +894,13 @@ test("firmware purge is charged per swap and by length, not grams", () => {
     { id: "b", label: "B", grams: 41, material: "PLA", color: "Red", tempC: 210 },
   ]);
   assert.equal(two.totalPauses, 2);
-  assert.ok(Math.abs(two.purgeGrams - 2 * mmToGrams(180, "PLA")) < 1e-9);
+  assert.ok(Math.abs(two.purgeGrams - 2 * mmToGrams(130, "PLA")) < 1e-9);
+  assert.ok(two.pauses.every((x) => Math.abs(x.unloadGrams - mmToGrams(30, "PLA")) < 1e-9));
   const cf = planRelay(heads, [
     { id: "cf", label: "CF", grams: 90, material: "PLA-CF", color: "Red", tempC: 220 },
   ]);
-  assert.ok(Math.abs(cf.pauses[0].purgeGrams - mmToGrams(180, "PLA-CF")) < 1e-9);
-  assert.ok(cf.pauses[0].purgeGrams > mmToGrams(180, "PLA"));
+  assert.ok(Math.abs(cf.pauses[0].purgeGrams - mmToGrams(130, "PLA-CF")) < 1e-9);
+  assert.ok(cf.pauses[0].purgeGrams > mmToGrams(130, "PLA"));
 });
 
 test("firmware purge: tiny spare never moves pauses backward; bad option falls back", () => {
@@ -1088,4 +1125,51 @@ test("M25 in the source file is commented out on export, not passed through", as
   const p = parseGcode("M83\n;LAYER_CHANGE\nG1 X10 E10\nM25\nM25");
   assert.equal(p.sourceM25Count, 2);
   assert.ok(filamentWarnings(p).some((w) => /does not add new M25/.test(w)));
+});
+
+test("Kuzuri prime: rib walls after CP EMPTY GRID END count until WIPE_TOWER_END", () => {
+  // Snorca prints prime-tower rib walls after CP EMPTY GRID END, up
+  // to WIPE_TOWER_END. A single tower flag ended the tower at the
+  // EMPTY GRID END and read 1.2 g where the slicer says 2.25 g.
+  // Fixture scaled to those grams: 1.20 g before the END, 1.04 g of
+  // rib walls after it, 2.24 g total prime.
+  const mmFor = (g) => g / mmToGrams(1);
+  const g = ["M83", ";LAYER_CHANGE", "T0",
+    "; WIPE_TOWER_START",
+    "; CP EMPTY GRID START",
+    `G1 X10 Y10 E${mmFor(1.20).toFixed(3)} F1800`,
+    "; CP EMPTY GRID END",
+    `G1 X20 Y10 E${mmFor(1.04).toFixed(3)} F1800 ; rib wall`,
+    "; WIPE_TOWER_END",
+    ";TYPE:Outer wall", "G1 X30 Y10 E10 F1800"].join("\n");
+  const p = parseGcode(g);
+  assert.ok(Math.abs(mmToGrams(p.primeTowerMm) - 2.24) < 0.01,
+    `prime ${mmToGrams(p.primeTowerMm)} g, expected ~2.24 g (not 1.20 g)`);
+});
+
+test("head picker: T4+ unassigned is not planned; assigned T4 names its head", () => {
+  const curve = Array.from({ length: 101 }, (_, l) => ({
+    layer: l + 1, line: l * 10, timeSec: l * 60, grams: l,
+  }));
+  const spare = [{ id: "s", label: "Red spare", grams: 200, material: "PLA", color: "Red", tempC: 210 }];
+  const base = { tool: 4, needGrams: 100, remainingGrams: 10, material: "PLA", color: "Red", tempC: 210, curve };
+  // No picker value at all: T4+ has no default head.
+  const noPick = planRelay([base], spare);
+  assert.equal(noPick.headPlans[0].physicalHead, null);
+  assert.equal(noPick.totalPauses, 0);
+  assert.equal(noPick.feasible, false);
+  assert.ok(noPick.warnings.some((w) => /T4 has no physical head picked/.test(w)));
+  // Explicit unassigned behaves the same.
+  const unassigned = planRelay([{ ...base, physicalHead: null }], spare);
+  assert.equal(unassigned.totalPauses, 0);
+  assert.equal(unassigned.feasible, false);
+  // Picked: planned, and the exported pause names Head 2 (T4).
+  const assigned = planRelay([{ ...base, physicalHead: 2 }], spare);
+  assert.equal(assigned.feasible, true);
+  assert.equal(assigned.pauses[0].physicalHead, 2);
+  const out = insertPauses(Array(200).fill("G1 X1").join("\n"), assigned.pauses, { command: "M600" });
+  assert.match(out, /Load spare spool "Red spare" on Head 2 \(T4\)/);
+  assert.match(out, /M117 Relay Head 2 \(T4\): load Red spare/);
+  assert.match(out, /^M600$/m); // M600 (=PAUSE) is the safe option, not M25
+  assert.doesNotMatch(out, /^M25$/m);
 });

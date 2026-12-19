@@ -108,15 +108,16 @@ function renderHeads() {
       <div class="mini-grid">
         <label>Colour<input data-head="${h.tool}" data-field="color" value="${esc(h.color)}"></label>
         <label>Material<select data-head="${h.tool}" data-field="material">${materialOptions(h.material)}</select></label>
-        <label>Physical head<select data-head="${h.tool}" data-field="physicalHead">${[1,2,3,4].map((n) => `<option value="${n}" ${n === h.physicalHead ? "selected" : ""}>Head ${n}</option>`).join("")}</select></label>
+        <label>Physical head<select data-head="${h.tool}" data-field="physicalHead"><option value="" ${h.physicalHead === null ? "selected" : ""}>Unassigned</option>${[1,2,3,4].map((n) => `<option value="${n}" ${n === h.physicalHead ? "selected" : ""}>Head ${n}</option>`).join("")}</select></label>
       </div>
       <label>Left (g)<input type="number" min="0" step="1" data-head="${h.tool}" data-field="remainingGrams" value="${h.remainingGrams}"></label>
     </div>`).join("");
   document.querySelectorAll("[data-head]").forEach((el) => {
     el.addEventListener("input", () => {
-      const h = state.heads[Number(el.dataset.head)];
+      const h = state.heads.find((x) => x.tool === Number(el.dataset.head));
       const f = el.dataset.field;
-      h[f] = f === "remainingGrams" ? Math.max(0, Number(el.value) || 0) : f === "physicalHead" ? Number(el.value) : el.value;
+      h[f] = f === "remainingGrams" ? Math.max(0, Number(el.value) || 0)
+        : f === "physicalHead" ? (el.value === "" ? null : Number(el.value)) : el.value;
       if (f === "color" || f === "physicalHead") {
         const tag = document.querySelector(`[data-tag="${h.tool}"]`);
         if (tag) {
@@ -177,7 +178,8 @@ function buildHeads() {
     // value is unknown (null skips the temp check), not a stale demo
     // default that could reject a compatible spare.
     const tempC = toolInfo ? toolInfo.tempC : h.tempC;
-    return { ...h, tempC, needGrams, curve: consumptionCurve(state.parsed, h.tool, h.material) };
+    return { ...h, tempC, needGrams, density: toolInfo?.density ?? null,
+      curve: consumptionCurve(state.parsed, h.tool, h.material) };
   });
 }
 
@@ -217,21 +219,22 @@ function update() {
   if (!state.parsed) return;
   const heads = buildHeads();
   // Empty purge field (mid-retype) must not read as 0 = no allowance:
-  // pass NaN so the core falls back to the owner-reported estimate.
-  // Only an explicit 0 disables it.
+  // pass NaN so the core falls back to the firmware v2.2.0 lengths.
+  // Only an explicit 0 disables all firmware allowances.
   const purgeRaw = String($("opt-purge").value ?? "").trim();
   const plan = planRelay(heads, state.spares, { strictColor: $("opt-strict-color").checked, purgeMmPerSwap: purgeRaw === "" ? NaN : Number(purgeRaw) });
   state.plan = plan;
   state.currentHeads = heads;
   const price = Math.max(0, Number($("opt-price").value) || 0);
   const totalG = heads.reduce((s, h) => s + h.needGrams, 0);
-  // Displayed total must be the whole job, not just planned T0–T3:
-  // Kuzuri's 5-colour file read 2.4 g where the slicer says 2.87 g
-  // because T4 was left out. Prefer the slicer footer total; else
-  // add T4+ grams (slicer grams, or parsed length × density) on top.
-  const extraG = state.parsed.tools.filter((t) => t.tool > 3 && t.used)
-    .reduce((sum, t) => sum + (t.slicerGrams > 0 ? t.slicerGrams
-      : mmToGrams(t.filamentMm, MATERIALS[t.materialType] ? t.materialType : "PLA", t.density)), 0);
+  // Displayed total must be the whole job, not just T0–T3: Kuzuri's
+  // 5-colour file read 2.4 g where the slicer says 2.87 g because
+  // T4 was left out. Every used filament now has a row (T4+ included,
+  // assigned or not), so totalG is already whole-job; prefer the
+  // slicer footer total when present and consistent.
+  const extraG = heads.filter((h) => h.tool > 3)
+    .reduce((sum, h) => sum + h.needGrams, 0);
+  const t0t3G = totalG - extraG;
   // Footer total is preferred, but not blindly: core already drops
   // a total inconsistent with the per-filament sum (either
   // direction, keeping it in slicerTotalGramsRejected); here a
@@ -241,7 +244,7 @@ function update() {
   // (assumed densities where the footer gives none), so this
   // window is wider than core's footer-vs-footer bound:
   // max(0.1 g, 5% of the planned sum) each way.
-  const plannedTotalG = totalG + extraG;
+  const plannedTotalG = totalG;
   const footerTotalG = state.parsed.slicerTotalGrams;
   const rejectedFooterTotalG = state.parsed.slicerTotalGramsRejected ?? null;
   const perFilamentSumG = state.parsed.tools
@@ -261,47 +264,46 @@ function update() {
   const primeG = primeFromFooter
     ? state.parsed.slicerPrimeTowerGrams
     : Object.entries(state.parsed.primeTowerMmByTool || {})
-        .reduce((sum, [t, mm]) => sum + mmToGrams(mm, heads[Number(t)]?.material || "PLA", state.parsed.tools.find((x) => x.tool === Number(t))?.density), 0);
+        .reduce((sum, [t, mm]) => sum + mmToGrams(mm, heads.find((h) => h.tool === Number(t))?.material || "PLA", state.parsed.tools.find((x) => x.tool === Number(t))?.density), 0);
 
   $("job-stats").innerHTML = [
     ["File", state.fileName],
     ["Layers", state.parsed.layerCount],
     ["Tool changes", state.parsed.toolchanges],
     ["Est. print time", formatDuration(state.parsed.timeSec)],
-    ["Filament total", `${displayTotalG.toFixed(2)} g${extraG > 0 ? ` (incl. T4+; T0–T3 planned ${totalG.toFixed(2)} g)` : ""}`],
+    ["Filament total", `${displayTotalG.toFixed(2)} g${extraG > 0 ? ` (incl. T4+; T0–T3 ${t0t3G.toFixed(2)} g)` : ""}`],
     [primeFromFooter ? "Prime tower (slicer footer)" : "Prime tower (parsed est.)", `${primeG.toFixed(2)} g`],
     ["Filament cost", price ? `$${(displayTotalG / 1000 * price).toFixed(2)}` : "—"],
   ].map(([k, v]) => `<div class="stat"><b>${esc(v)}</b>${k}</div>`).join("");
 
-  const extraTools = state.parsed.tools.filter((t) => t.tool > 3 && t.filamentMm > 0);
+  // T4+ filaments are real filaments the firmware maps to a head
+  // at print start: assigned ones are planned like any other;
+  // unassigned used ones are warned about, never planned, and must
+  // never let a feasible-looking plan read as "can finish".
+  const extraTools = heads.filter((h) => h.tool > 3 && h.needGrams > 0);
   state.extraTools = extraTools;
-  const extraLabel = extraTools.map((t) => "T" + t.tool).join(", ");
-  // Extrusion on T4+ is real extrusion, just outside the U1's T0–T3:
-  // it must never read as "no extrusion", and a feasible T0–T3 plan
-  // must never read as "this print can finish" while those heads are
-  // unchecked (their filament is not in totalG either).
-  const onlyExtra = totalG <= 0.05 && extraTools.length > 0;
-  const noExtrusion = totalG <= 0.05 && !extraTools.length;
-  // Every export (G-code, job sheet, copy) checks this one reason,
-  // so the alert always names the actual blocker.
+  const unassigned = heads.filter((h) => h.needGrams > 0 && h.physicalHead === null);
+  state.unassignedTools = unassigned;
+  const unassignedLabel = unassigned.map((h) => "T" + h.tool).join(", ");
+  const noExtrusion = totalG <= 0.05;
+  // Every export (G-code, job sheet, copy) checks these reasons, so
+  // the alert always names the actual blocker.
   state.exportBlockReasons = [
-    ...(onlyExtra ? [`This file extrudes only on ${extraLabel}, outside the U1's T0–T3 — nothing plannable to export.`] : []),
-    ...(noExtrusion ? ["No plannable T0–T3 extrusion in the loaded file — nothing to export."] : []),
+    ...(noExtrusion ? ["No extrusion in the loaded file — nothing to export."] : []),
+    ...(unassigned.length ? [`${unassignedLabel} ${unassigned.length > 1 ? "have" : "has"} no physical head picked — pick the head the firmware maps ${unassigned.length > 1 ? "them" : "it"} to before exporting.`] : []),
   ];
   state.planValid = state.exportBlockReasons.length === 0;
   const firstPause = plan.pauses[0];
-  $("verdict").className = plan.feasible && !noExtrusion && !extraTools.length ? "good" : "bad";
-  $("verdict").innerHTML = onlyExtra
-    ? `<b>⚠️ This file extrudes only on ${extraLabel} — outside the U1's T0–T3.</b>
-       SpoolRelay cannot plan or check those heads, so there is no verdict for this job.
-       Re-slice it for the Snapmaker U1 (four toolheads) and load that file.`
-    : noExtrusion
+  $("verdict").className = plan.feasible && !noExtrusion && !unassigned.length ? "good" : "bad";
+  $("verdict").innerHTML = noExtrusion
     ? `<b>⚠️ No extrusion found in this file.</b> It may not be sliced G-code
        (or it is binary G-code). Load a text .gcode file sliced for the U1.`
-    : extraTools.length && plan.feasible
-    ? `<b>⚠️ T0–T3 are covered${plan.totalPauses ? ` with ${plan.totalPauses} planned relay${plan.totalPauses > 1 ? "s" : ""}` : ""}, but this file also extrudes on ${extraLabel}.</b>
-       SpoolRelay only plans the U1's T0–T3, so ${extraLabel} ${extraTools.length > 1 ? "are" : "is"} NOT covered
-       and this plan does <strong>not</strong> prove the print can finish. Re-slice for the U1 before trusting it.`
+    : unassigned.length
+    ? `<b>⚠️ ${unassignedLabel} ${unassigned.length > 1 ? "have" : "has"} no physical head picked, so ${unassigned.length > 1 ? "they are" : "it is"} NOT covered by this plan.</b>
+       The firmware maps T4–T31 to a head at print start — pick that head in the
+       head picker (and enter the grams left on that spool) and ${unassignedLabel}
+       will be planned like any other filament. Until then this plan does
+       <strong>not</strong> prove the print can finish.`
     : plan.totalPauses === 0 && plan.feasible
     ? `<b>✅ No relays needed.</b> Every loaded spool covers this job with room to spare.`
     : plan.feasible
@@ -311,10 +313,10 @@ function update() {
          Export the pause-ready G-code below and the printer will ask you at exactly the right layer.`
       : `<b>⚠️ This print cannot finish with the spools listed.</b>
          ${plan.uncoveredGrams.toFixed(1)} g short after every compatible spare.
-         Add a spare spool (same material family) or load a fuller spool before starting.${extraTools.length ? ` It also extrudes on ${extraLabel}, outside the U1's T0–T3, which this plan does not cover.` : ""}`;
+         Add a spare spool (same material family) or load a fuller spool before starting.`;
 
   $("head-cards").innerHTML = `<div class="head-cards">` + plan.headPlans.map((hp) => {
-    const h = heads[hp.tool];
+    const h = heads.find((x) => x.tool === hp.tool);
     const need = Math.max(hp.needGrams, 0.01);
     const loadedPct = Math.min(100, (hp.remainingGrams / need) * 100);
     const sparePct = Math.min(100 - loadedPct, (hp.suppliedGrams / need) * 100);
@@ -324,7 +326,7 @@ function update() {
       : `🔁 Runs dry during layer ${hp.firstRunout?.layer ?? "?"} · relay pauses before it`;
     return `<div class="card"><h4><span class="dot" style="background:${toolColor(h)}"></span>${headLabel(hp.tool, hp.physicalHead)} · ${esc(h.color)}</h4>
       <div class="bar"><i style="width:${loadedPct}%;background:${toolColor(h)}"></i><i style="width:${sparePct}%;background:#f59e0b"></i></div>
-      <p>Needs <b>${hp.needGrams.toFixed(1)} g</b> · loaded <b>${hp.remainingGrams.toFixed(0)} g</b>${hp.suppliedGrams ? ` · spares <b>+${hp.suppliedGrams.toFixed(0)} g net</b>` : ""}</p>
+      <p>Needs <b>${hp.needGrams.toFixed(1)} g</b>${hp.firstUseGrams ? ` (incl. first-use pre-extrude)` : ""} · loaded <b>${hp.remainingGrams.toFixed(0)} g</b>${hp.suppliedGrams ? ` · spares <b>+${hp.suppliedGrams.toFixed(0)} g net</b>` : ""}</p>
       <p>${status}</p></div>`;
   }).join("") + `</div>`;
 
@@ -334,9 +336,9 @@ function update() {
     (plan.pauses.length ? `<span><span class="dot" style="background:#f59e0b"></span>relay pause</span>` : "");
 
   $("pause-table").innerHTML = plan.pauses.length
-    ? `<table><thead><tr><th>#</th><th>When</th><th>Head</th><th>Load this spool</th><th>Consumed by then</th><th>Est. purge</th></tr></thead><tbody>` +
+    ? `<table><thead><tr><th>#</th><th>When</th><th>Head</th><th>Load this spool</th><th>Consumed by then</th><th>Est. purge (new spool)</th></tr></thead><tbody>` +
       plan.pauses.map((p, i) => `<tr><td>${i + 1}</td><td>Before layer <b>${p.layer}</b> · ~${formatDuration(p.timeSec)} in</td>
-        <td><span class="dot" style="background:${toolColor(heads[p.tool])}"></span>${headLabel(p.tool, p.physicalHead)}</td>
+        <td><span class="dot" style="background:${toolColor(heads.find((h) => h.tool === p.tool))}"></span>${headLabel(p.tool, p.physicalHead)}</td>
         <td>${esc(p.spareLabel)}</td><td>${p.atGrams.toFixed(1)} g</td><td>~${p.purgeGrams.toFixed(2)} g</td></tr>`).join("") + `</tbody></table>`
     : `<p class="hint">No pauses required for this job with the current spools.</p>`;
 
@@ -353,7 +355,7 @@ function update() {
   }
   // Any used filament counts, however small: a ≤0.05 g filament
   // picked onto the same head as another still cannot load.
-  const picked = heads.filter((h) => h.needGrams > 0).map((h) => h.physicalHead);
+  const picked = heads.filter((h) => h.needGrams > 0 && h.physicalHead !== null).map((h) => h.physicalHead);
   const dupHeads = [...new Set(picked.filter((n, i) => picked.indexOf(n) !== i))];
   state.dupHeads = dupHeads;
   if (dupHeads.length) {
@@ -368,8 +370,8 @@ function update() {
     $("verdict").innerHTML = `<b>⚠️ Two filaments are picked for the same physical head (${dupHeads.map((n) => "Head " + n).join(", ")}).</b>
        Only one spool can load on a head — fix the head picker before trusting or exporting this plan.`;
   }
-  if (extraTools.length) {
-    allWarnings.push(`This file also extrudes on ${extraTools.map((t) => "T" + t.tool).join(", ")} — SpoolRelay only plans the U1's T0–T3, so those heads are NOT covered by this plan.`);
+  if (unassigned.length) {
+    allWarnings.push(`${unassignedLabel} unassigned — pick a physical head for ${unassigned.length > 1 ? "each" : "it"} in the head picker; unassigned filaments are not planned and exports are blocked.`);
   }
   $("warnings").innerHTML = allWarnings.length
     ? `<div class="warn">${allWarnings.map(esc).join("<br>")}</div>` : "";
@@ -379,15 +381,29 @@ function loadGcode(name, text) {
   state.fileName = name;
   state.gcodeText = text;
   state.parsed = parseGcode(text);
-  // Colours/materials from the file's settings block, not demo defaults.
-  for (const h of state.heads) {
-    // Head mapping is per-file: never carry a previous file's picker
-    // choices silently into the next one.
-    h.physicalHead = h.tool + 1;
-    const info = state.parsed.tools.find((t) => t.tool === h.tool);
-    if (info?.color) h.color = info.color;
-    if (info?.materialType && MATERIALS[info.materialType]) h.material = info.materialType;
-  }
+  // One row per filament: T0–T3 always, plus every used T4+ filament
+  // (the firmware maps T4–T31 to a head at print start, so each needs
+  // its own picker row). Colours/materials come from the file's
+  // settings block, not demo defaults; remaining grams carry over by
+  // tool, but head mapping is per-file and resets: T0–T3 default to
+  // Heads 1–4, T4+ starts unassigned until picked.
+  const previous = new Map(state.heads.map((h) => [h.tool, h]));
+  const extraUsed = state.parsed.tools
+    .filter((t) => t.tool > 3 && t.used)
+    .map((t) => t.tool);
+  state.heads = [0, 1, 2, 3, ...extraUsed].map((tool) => {
+    const prev = previous.get(tool);
+    const info = state.parsed.tools.find((t) => t.tool === tool);
+    return {
+      tool,
+      physicalHead: tool <= 3 ? tool + 1 : null,
+      remainingGrams: prev?.remainingGrams ?? 0,
+      material: info?.materialType && MATERIALS[info.materialType]
+        ? info.materialType : prev?.material || "PLA",
+      color: info?.color || prev?.color || "",
+      tempC: prev?.tempC ?? 210,
+    };
+  });
   renderHeads();
   update();
 }
@@ -407,18 +423,18 @@ function jobSheet() {
     `# U1 SpoolRelay job sheet`, ``,
     `File: ${state.fileName} · ${state.parsed.layerCount} layers · est. ${formatDuration(state.parsed.timeSec)}`, ``,
     `## Heads`, ``,
-    ...plan.headPlans.map((hp) => `- ${headLabel(hp.tool, hp.physicalHead)} ${heads[hp.tool].color} (${heads[hp.tool].material}): needs ${hp.needGrams.toFixed(1)} g, loaded ${hp.remainingGrams.toFixed(0)} g` +
+    ...plan.headPlans.map((hp) => { const h = heads.find((x) => x.tool === hp.tool); return `- ${headLabel(hp.tool, hp.physicalHead)} ${h.color} (${h.material}): needs ${hp.needGrams.toFixed(1)} g${hp.firstUseGrams ? " (incl. first-use pre-extrude)" : ""}, loaded ${hp.remainingGrams.toFixed(0)} g` +
       (hp.assignedSpares.length ? `, relays: ${hp.assignedSpares.map((s) => s.label).join(" → ")}` : "") +
-      (hp.uncoveredGrams > 0.05 ? ` — ⚠️ ${hp.uncoveredGrams.toFixed(1)} g SHORT` : "")),
+      (hp.uncoveredGrams > 0.05 ? ` — ⚠️ ${hp.uncoveredGrams.toFixed(1)} g SHORT` : ""); }),
     ``, `## Pause schedule`, ``,
     ...(plan.pauses.length
-      ? plan.pauses.map((p, i) => `${i + 1}. Before layer ${p.layer} (~${formatDuration(p.timeSec)} in): load "${p.spareLabel}" on ${headLabel(p.tool, p.physicalHead)} (est. firmware purge ~${p.purgeGrams.toFixed(2)} g, owner-reported)`)
+      ? plan.pauses.map((p, i) => `${i + 1}. Before layer ${p.layer} (~${formatDuration(p.timeSec)} in): load "${p.spareLabel}" on ${headLabel(p.tool, p.physicalHead)} (est. ~${p.purgeGrams.toFixed(2)} g purge off the new spool, ~${p.unloadGrams.toFixed(2)} g unload off the old spool; firmware v2.2.0 lengths, not hardware-validated)`)
       : ["No pauses needed."]),
     ...(state.dupHeads?.length
       ? [``, `⚠️ Two filaments are picked for the same physical head (${state.dupHeads.map((n) => "Head " + n).join(", ")}) — this plan cannot be executed as picked.`]
       : []),
-    ...(state.extraTools?.length
-      ? [``, `⚠️ This file also extrudes on ${state.extraTools.map((t) => "T" + t.tool).join(", ")} — outside the U1's T0–T3 and NOT covered by this plan.`]
+    ...(state.unassignedTools?.length
+      ? [``, `⚠️ ${state.unassignedTools.map((t) => "T" + t.tool).join(", ")} unassigned — no physical head picked, NOT covered by this plan.`]
       : []),
     ``, ...filamentWarnings(state.parsed).map((w) => `⚠️ ${w}`),
     ``, `Generated locally by U1 SpoolRelay. Test on a short print before trusting an overnight job.`,
@@ -432,7 +448,7 @@ function jobSheet() {
 function exportBlocked() {
   if (state.planValid) return false;
   alert((state.exportBlockReasons || []).join("\n") ||
-    "No plannable T0–T3 extrusion in the loaded file — nothing to export.");
+    "No extrusion in the loaded file — nothing to export.");
   return true;
 }
 $("btn-export-gcode").addEventListener("click", () => {

@@ -2,8 +2,8 @@
 //
 // Domain model
 // ------------
-// A Snapmaker U1 print uses up to four toolheads (T0–T3), each fed by its own
-// spool. Slicers report how much filament a job needs in total, but not *when*
+// A Snapmaker U1 print uses four toolheads; filaments T0–T31 map onto them
+// at print start. Slicers report how much filament a job needs in total, but not *when*
 // each head's spool will run dry. SpoolRelay parses the sliced G-code, builds a
 // cumulative consumption curve per head, then plans "relays": which spare spool
 // takes over on which head, and at which layer the printer must pause for the
@@ -24,13 +24,20 @@ export const MATERIALS = {
 
 export const FILAMENT_DIAMETER_MM = 1.75;
 
-// Owner-reported U1 firmware purge on a spool swap (Kuzuri, 18 Dec
-// 2026): ~110 + 30 + 20 + 20 mm of filament before printing resumes,
-// ≈0.54 g for PLA. This is an estimate from one owner's machine, not
-// hardware-validated by us, so the planner reserves it per relay swap
-// and labels it as an estimate wherever it is shown. Length (mm), not
-// grams, so denser materials reserve proportionally more grams.
-export const FIRMWARE_PURGE_MM_PER_SWAP = 180;
+// U1 firmware filament lengths, from the firmware v2.2.0 source
+// (not weighed or hardware-validated by us — the planner reserves
+// them and labels them as estimates wherever shown). Attribution
+// matters, because each length comes off a different spool:
+//  - FIRST_USE: 20 mm pre-extrude, once per filament per print, so
+//    it belongs on every used filament's need from the start;
+//  - UNLOAD: 30 mm extruded off the OLD spool when it is swapped out;
+//  - PURGE: ~130 mm off the NEW spool on a relay swap before
+//    printing resumes (≈0.39 g for PLA).
+// Lengths (mm), not grams, so denser materials reserve
+// proportionally more grams.
+export const FIRST_USE_PRE_EXTRUDE_MM = 20;
+export const UNLOAD_MM_PER_SWAP = 30;
+export const FIRMWARE_PURGE_MM_PER_SWAP = 130;
 
 /** Grams for a length of 1.75 mm filament. */
 export function mmToGrams(mm, material = "PLA", densityOverride = null) {
@@ -693,7 +700,10 @@ export function filamentWarnings(parsed) {
     "Tool numbers are as sliced, and T is not necessarily the physical head: Snapmaker Orca / the touchscreen may remap filaments to different heads (Fluidd reportedly does not remap). Set each filament's physical head with the head picker and verify the mapping before printing.");
   const extra = used.filter((t) => t.tool > 3);
   if (extra.length) warnings.push(
-    `This file uses ${extra.map((t) => "T" + t.tool).join(", ")} beyond the U1's four heads; via Fluidd, T4+ reportedly prints from head 1. SpoolRelay does not plan those heads.`);
+    `This file uses ${extra.map((t) => "T" + t.tool).join(", ")} beyond the U1's four heads. ` +
+    `The firmware maps T4–T31 to a physical head at print start, so pick that head for each ` +
+    `such filament in the head picker — unassigned filaments are warned about and not planned ` +
+    `(via Fluidd, T4+ reportedly prints from head 1 instead).`);
   const unused = (parsed.tools || []).filter((t) => !t.used && t.slicerGrams === 0);
   if (unused.length) warnings.push(
     `${unused.map((t) => "T" + t.tool).join(", ")} listed at 0 g by the slicer — marked unused and excluded from the relay plan.`);
@@ -791,20 +801,49 @@ export function compatibility(spare, head, { strictColor = false, maxTempDeltaC 
  */
 export function planRelay(heads, spares, options = {}) {
   const { strictColor = false } = options;
-  // Firmware purge reserved per relay swap; 0 disables it (e.g. a
-  // firmware/profile that does not purge on resume). A non-finite or
-  // negative value must not silently drop the allowance: NaN falls
-  // back to the owner-reported estimate, negative clamps to 0.
-  const purgeMmPerSwap = Number.isFinite(options.purgeMmPerSwap)
-    ? Math.min(10000, Math.max(0, options.purgeMmPerSwap))
-    : FIRMWARE_PURGE_MM_PER_SWAP;
+  // Firmware lengths (v2.2.0 source, not hardware-validated by us):
+  // purgeMmPerSwap is the ~130 mm off the NEW spool per relay swap;
+  // firstUseMm is the 20 mm pre-extrude once per filament per print;
+  // unloadMm is the 30 mm off the OLD spool per swap. An explicit
+  // purgeMmPerSwap of 0 is the documented opt-out and disables all
+  // three allowances unless firstUseMm/unloadMm are set explicitly.
+  // A non-finite or negative value must not silently drop an
+  // allowance: NaN falls back to the firmware length, negative
+  // clamps to 0.
+  const lengthOption = (value, fallback) => Number.isFinite(value)
+    ? Math.min(10000, Math.max(0, value)) : fallback;
+  const purgeMmPerSwap = lengthOption(options.purgeMmPerSwap, FIRMWARE_PURGE_MM_PER_SWAP);
+  const allowancesOff = options.purgeMmPerSwap === 0;
+  const firstUseMm = lengthOption(options.firstUseMm,
+    allowancesOff ? 0 : FIRST_USE_PRE_EXTRUDE_MM);
+  const unloadMm = lengthOption(options.unloadMm,
+    allowancesOff ? 0 : UNLOAD_MM_PER_SWAP);
+  // T is not necessarily the physical head (firmware remaps T0–T31
+  // to heads at print start): a valid picked head wins, an explicit
+  // null is unassigned (T4+ until picked — warned, not planned),
+  // and no picker value at all defaults T0–T3 to Heads 1–4.
+  const resolveHead = (h) =>
+    Number.isInteger(h.physicalHead) && h.physicalHead >= 1 && h.physicalHead <= 4
+      ? h.physicalHead
+      : h.physicalHead === null ? null
+      : (h.tool >= 0 && h.tool <= 3 ? h.tool + 1 : null);
   // Non-finite grams must not poison the plan: NaN remaining made the
   // deficit NaN (no pause planned, feasible=false, no warning), and an
   // Infinity spare (typing 1e999 in the grams field) produced Infinity
   // waste/leftover in the UI. NaN reads as 0 (an unknown remaining is
   // an empty spool — fail-safe, pause at the top); Infinity clamps.
   const grams = (v) => (Number.isNaN(v) ? 0 : Math.min(1e6, Math.max(0, v || 0)));
-  const needs = heads.map((h) => grams(h.needGrams));
+  // First-use pre-extrude belongs on every used filament's need
+  // from the start (once per filament per print, not per swap):
+  // need and curve both shift by it, so a spool that only just
+  // covers the slicer grams is not called feasible. Unused
+  // filaments (need 0) get no pre-extrude.
+  const firstUseGrams = heads.map((h) => grams(h.needGrams) > 0
+    ? mmToGrams(firstUseMm, h.material, h.density) : 0);
+  const needs = heads.map((h, i) => grams(h.needGrams) + firstUseGrams[i]);
+  const curves = heads.map((h, i) => (h.curve || []).map((pt) => ({
+    ...pt, grams: pt.grams + firstUseGrams[i],
+  })));
   const remainings = heads.map((h) => grams(h.remainingGrams));
   const deficits = heads.map((h, i) => Math.max(0, needs[i] - remainings[i]));
   // Normalize every spare through grams(), not just non-finite ones:
@@ -820,13 +859,15 @@ export function planRelay(heads, spares, options = {}) {
   const ignoredSpares = positive.slice(10);
 
   // candidate spares per head (compatible only), as indices into `usable`
+  // Unassigned filaments get no spares: a pause prompt cannot name
+  // a head nobody picked. Their deficit stays uncovered/warned.
   const candidates = heads.map((h, i) =>
-    deficits[i] > 0
+    deficits[i] > 0 && resolveHead(h) !== null
       ? usable.filter((s) => compatibility(s, h, options).ok)
       : []
   );
   const candidateIdx = heads.map((h, i) =>
-    deficits[i] > 0
+    deficits[i] > 0 && resolveHead(h) !== null
       ? usable.map((s, j) => j).filter((j) => compatibility(usable[j], h, options).ok)
       : []
   );
@@ -864,16 +905,41 @@ export function planRelay(heads, spares, options = {}) {
     let emptyAt = remainings[headIdx];
     const events = [];
     const loaded = [];
+    // Spool being swapped OUT at the current pause (for unload
+    // attribution): the loaded spool first, then each spare in
+    // turn. A same-line successor replaces a never-loaded spare, so
+    // the old spool (and its tail) stays the original one.
+    let currentMaterial = h.material;
+    let currentDensity = h.density;
+    let oldSupplyAt = null;
+    let oldMaterial = h.material;
+    let oldDensity = h.density;
+    let lastPauseLine = null;
     for (const spare of spares) {
-      const at = runoutPoint(h.curve, emptyAt);
+      if (emptyAt >= needs[headIdx]) break; // covered; no swap, no unload
+      const at = runoutPoint(curves[headIdx], emptyAt);
       if (!at) break; // already covered; spare never loaded
+      // Unload extrudes unloadMm off the OLD spool at the swap. At a
+      // layer-boundary pause the old spool still holds its stranded
+      // tail (emptyAt - at.startGrams), which pays the unload first;
+      // only a shortfall beyond that tail is deducted from coverage
+      // (conservative: the new spool must make it up). Charging the
+      // whole unload to the new spool, or moving the pause a layer
+      // earlier to reserve it, would double-count the stranded tail.
+      if (at.line !== lastPauseLine) {
+        oldSupplyAt = emptyAt;
+        oldMaterial = currentMaterial;
+        oldDensity = currentDensity;
+        lastPauseLine = at.line;
+      }
+      const unloadHeadGrams = mmToGrams(unloadMm, h.material, h.density);
+      const tailGrams = Math.max(0, oldSupplyAt - at.startGrams);
+      const unloadShortfallGrams = Math.max(0, unloadHeadGrams - tailGrams);
       const event = {
         tool: h.tool,
-        // T ≠ physical head on the U1 (Snorca/touchscreen remap):
-        // carry the user-picked head so every label/export names the
-        // head to actually load. Default identity T0→Head 1 … T3→Head 4.
-        physicalHead: Number.isInteger(h.physicalHead) && h.physicalHead >= 1 && h.physicalHead <= 4
-          ? h.physicalHead : (h.tool >= 0 && h.tool <= 3 ? h.tool + 1 : null),
+        // Carry the user-picked physical head so every label/export
+        // names the head to actually load (T may be remapped).
+        physicalHead: resolveHead(h),
         spareId: spare.id,
         spareLabel: spare.label,
         layer: at.layer,
@@ -881,9 +947,13 @@ export function planRelay(heads, spares, options = {}) {
         line: at.line,
         atGrams: at.startGrams,
         purgeMm: purgeMmPerSwap,
-        // Actual grams off this spare (capped at what it holds);
-        // coverage/uncovered use head-equivalent grams instead.
+        // Actual grams off this (new) spare, capped at what it
+        // holds; coverage/uncovered use head-equivalent grams.
         purgeGrams: Math.min(spare.grams, mmToGrams(purgeMmPerSwap, spare.material)),
+        unloadMm,
+        // Grams off the old spool for the unload (its own density).
+        unloadGrams: mmToGrams(unloadMm, oldMaterial, oldDensity),
+        unloadShortfallGrams,
       };
       if (events.length && events[events.length - 1].line === at.line) {
         events[events.length - 1] = event;
@@ -904,10 +974,16 @@ export function planRelay(heads, spares, options = {}) {
       // on the same line and replaces it, purging only once — the
       // replaced spare is never actually loaded). Crediting by length
       // also keeps the cross-density case right: a denser spare
-      // yields fewer mm per gram, purge included.
+      // yields fewer mm per gram, purge included. The unload
+      // shortfall (old tail too small to pay the unload) is deducted
+      // here; a same-line successor replaces this event, so its own
+      // shortfall is recomputed against the same old spool.
       const spareMm = gramsToMm(spare.grams, spare.material);
       const usableMm = Math.max(0, spareMm - purgeMmPerSwap);
-      emptyAt = at.startGrams + mmToGrams(usableMm, h.material);
+      emptyAt = at.startGrams + mmToGrams(usableMm, h.material, h.density)
+        - unloadShortfallGrams;
+      currentMaterial = spare.material;
+      currentDensity = null;
     }
     return {
       events,
@@ -1043,9 +1119,9 @@ export function planRelay(heads, spares, options = {}) {
     pauses.push(...sim.events);
     return {
       tool: h.tool,
-      physicalHead: Number.isInteger(h.physicalHead) && h.physicalHead >= 1 && h.physicalHead <= 4
-        ? h.physicalHead : (h.tool >= 0 && h.tool <= 3 ? h.tool + 1 : null),
+      physicalHead: resolveHead(h),
       needGrams: needs[i],
+      firstUseGrams: firstUseGrams[i],
       remainingGrams: remainings[i],
       deficitGrams: deficits[i],
       assignedSpares: sim.loaded,
@@ -1053,19 +1129,31 @@ export function planRelay(heads, spares, options = {}) {
       suppliedGrams: Math.max(0, sim.emptyAt - remainings[i]),
       uncoveredGrams: sim.uncovered,
       leftoverGrams: sim.waste,
-      firstRunout: deficits[i] > 0 ? runoutPoint(h.curve, remainings[i]) : null,
+      firstRunout: deficits[i] > 0 ? runoutPoint(curves[i], remainings[i]) : null,
       events: sim.events,
     };
   });
 
   pauses.sort((a, b) => (a.timeSec ?? Infinity) - (b.timeSec ?? Infinity));
   const warnings = [];
-  if (pauses.length && purgeMmPerSwap > 0) {
+  if ((firstUseMm > 0 || unloadMm > 0 || purgeMmPerSwap > 0) &&
+      headPlans.some((hp) => hp.needGrams > 0)) {
     warnings.push(
-      `Relay plan reserves an estimated firmware purge of ~${purgeMmPerSwap} mm ` +
-      `(~${mmToGrams(purgeMmPerSwap, "PLA").toFixed(2)} g PLA) per spool swap, ` +
-      `owner-reported and not hardware-validated by us — a spare that only just ` +
-      `covers the deficit on paper is not called feasible; if your machine purges more, raise the allowance.`);
+      `Firmware lengths from the U1 firmware v2.2.0 source, not yet weighed or ` +
+      `hardware-validated by us: ${firstUseMm} mm first-use pre-extrude once per ` +
+      `filament (included in each need), ${unloadMm} mm unload off the old spool ` +
+      `per swap, and an estimated ~${purgeMmPerSwap} mm purge ` +
+      `(~${mmToGrams(purgeMmPerSwap, "PLA").toFixed(2)} g PLA) off the new spool ` +
+      `per swap — a spare that only just covers the deficit on paper is not ` +
+      `called feasible; if your machine purges more, raise the allowance.`);
+  }
+  for (const hp of headPlans) {
+    if (hp.physicalHead === null && hp.needGrams > 0) {
+      warnings.push(
+        `T${hp.tool} has no physical head picked — the firmware maps T4–T31 to a ` +
+        `head at print start, so pick that head in the head picker; until then ` +
+        `T${hp.tool} is not planned and no pause can name its head.`);
+    }
   }
   for (const hp of headPlans) {
     if (hp.uncoveredGrams > 0.05) {
@@ -1090,6 +1178,8 @@ export function planRelay(heads, spares, options = {}) {
     warnings,
     totalPauses: pauses.length,
     purgeMmPerSwap,
+    firstUseMm,
+    unloadMm,
     purgeGrams: pauses.reduce((s, p) => s + p.purgeGrams, 0),
     uncoveredGrams: best.score[0],
     wasteGrams: best.score[3],

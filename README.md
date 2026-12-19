@@ -30,9 +30,10 @@ and turns leftover spools from a liability into a plan.
    order: uncovered grams (print fails), number of pauses, colour mismatches, leftover waste.
    Compatibility is enforced: same material family, nozzle-temp window within 20 °C, optional
    exact-colour requirement. Incompatible spares are reported, never silently assigned.
-   Each relay swap also reserves an estimated firmware purge of ~180 mm of the new spool
-   (~0.54 g PLA, owner-reported — see Honest limits), so a spare that only just covers the
-   deficit on paper is not called feasible.
+   Firmware filament lengths (v2.2.0 source — see Honest limits) are reserved by spool:
+   20 mm first-use pre-extrude on every used filament's need, 30 mm unload off the old
+   spool per swap, and an estimated ~130 mm purge (~0.39 g PLA) off the new spool, so a
+   spare that only just covers the deficit on paper is not called feasible.
 4. **Exports** pause-ready G-code (`PAUSE` / `M600`, your choice; SpoolRelay does not add new
    `M25` — a U1 owner reports it is not safe on the U1 — and an `M25` already in the source file
    is commented out on export, with a warning) with an `M117` prompt naming the head and spool
@@ -56,8 +57,9 @@ T1 and T3 both run dry, and a 2-colour coaster), and the same files live in
 
 ## Demo walkthrough (30 seconds)
 
-1. The 4-colour demo loads automatically: T0 needs 199.3 g (260 g loaded ✅), T1 needs 61.3 g
-   (38 g loaded ⛔), T3 needs 25.2 g (14 g loaded ⛔).
+1. The 4-colour demo loads automatically: T0 needs 199.4 g (260 g loaded ✅), T1 needs 61.4 g
+   (38 g loaded ⛔), T3 needs 25.3 g (14 g loaded ⛔) — needs include the 20 mm first-use
+   pre-extrude per filament.
 2. SpoolRelay assigns the orange leftover to T1 (pause **before layer 82**, the layer it would
    run dry in) and the ivory leftover to T3 (pause **before layer 127**), and rejects the 500 g
    PETG spool as incompatible with PLA heads.
@@ -67,7 +69,7 @@ T1 and T3 both run dry, and a 2-colour coaster), and the same files live in
 ## Tests
 
 ```bash
-npm test             # 82 tests, node:test, zero dependencies
+npm test             # 88 tests, node:test, zero dependencies
 ```
 
 Covered: parser totals vs. the slicer metadata trailer, retraction cancellation, absolute-E/G92
@@ -80,7 +82,7 @@ cross-density spare credit (a PLA-CF spare on a PLA head is credited by volume, 
 relative→absolute E mode switches not recounting relative extrusion, `M200` volumetric
 (mm³) E converted by filament cross-section, `G28` homing resetting the position clock,
 pause-block sanitisation, an end-to-end plan on the bundled demo file,
-the UI verdict never claiming success for a file that also extrudes on T4+ (outside the U1's T0–T3),
+the UI verdict never claiming success while a used T4+ filament is unassigned,
 and real Snapmaker Orca marker order from a U1 owner's file: duplicate layer markers
 (`;LAYER_CHANGE` + `;BEFORE/AFTER_LAYER_CHANGE`) count once, Klipper `M83` relative E
 survives `G90` toolchange blocks, and `; WIPE_TOWER_START/END` bounds the prime tower.
@@ -92,7 +94,11 @@ totals, negative/stale figures dropped — including a total far above the per-f
 which falls back to the parsed sum with a warning — explicit prime 0 honoured, T4 extrusion
 with 0 g listed still counted), source-file `M25` commented out on export, and the UI blocking all
 exports on a duplicated physical head (including a ≤0.05 g filament) with the picker
-resetting on each new file.
+resetting on each new file, prime rib walls after `CP EMPTY GRID END` counting until
+`WIPE_TOWER_END` (1.20 g → 2.24 g on a scaled fixture), T4+ starting unassigned (warned,
+not planned, export blocked) and planning under its picked head once assigned, and the
+firmware-length attribution (20 mm first-use on every used filament's need, 30 mm unload
+off the old spool, ~130 mm purge off the new spool).
 
 ## Honest limits
 
@@ -110,9 +116,12 @@ resetting on each new file.
   absorbs.
 - Tool numbers are as sliced and T is not necessarily the physical head: Snapmaker Orca / the
   touchscreen may remap filaments to different physical heads (Fluidd reportedly does not, and
-  T4+ there prints from head 1). Set each filament's physical head with the head picker — pause
-  labels, the job sheet and exported G-code then name that head — and verify the mapping before
-  printing. Displayed filament total is the whole job (slicer footer total when present and
+  T4+ there prints from head 1). The firmware maps T0–T31 to heads at print start: every used
+  filament gets a picker row, T0–T3 default to Heads 1–4, and T4+ starts unassigned — warned
+  about, not planned, and blocking export until a head is picked. Assigned T4+ filaments are
+  planned like any other; two used filaments picked onto the same head block export, because
+  shared-head spool-swap sequencing is not modelled. Pause labels, the job sheet and exported
+  G-code name the picked head — verify the mapping before printing. Displayed filament total is the whole job (slicer footer total when present and
   consistent with the per-filament sum, T4+ included; otherwise the parsed planned+T4+ sum),
   not just the planned T0–T3 sum. Prime tower is a parsed estimate from the file's prime
   segments (`WIPE_TOWER` / `CP EMPTY GRID` / `CP TOOLCHANGE` / `TYPE:`): no Snapmaker Orca
@@ -124,12 +133,14 @@ resetting on each new file.
   which the spool would run dry, so a few tenths of a gram may remain on the old spool.
 - Print-time estimates derive from feedrates and ignore acceleration, so treat "≈35 min in" as a
   planning guide, not a promise.
-- The ~180 mm/swap firmware-purge allowance (110 + 30 + 20 + 20 mm) is an estimate reported
-  by one U1 owner, not measured by us on hardware; your firmware/profile may purge more or
-  less. The whole allowance is charged to the incoming spool (including the ~30 mm unload
-  portion), which errs conservative. It is charged by filament length, so denser materials
-  reserve more grams. Clearing the purge field in the UI restores this estimate; only an
-  explicit 0 disables it.
+- Firmware filament lengths are taken from the U1 firmware v2.2.0 source and have not yet
+  been weighed or hardware-validated by us; your firmware/profile may purge more or less.
+  Attribution: 20 mm first-use pre-extrude once per filament per print (included in every
+  used filament's need from the start), 30 mm unload off the old spool per swap (paid from
+  the stranded tail at the layer-boundary pause first; only a shortfall beyond that tail is
+  deducted from coverage), and ~130 mm purge off the new spool per swap. Lengths are charged
+  by filament length, so denser materials reserve more grams. Clearing the purge field in
+  the UI restores the ~130 mm estimate; only an explicit 0 disables all firmware allowances.
 - Weigh your spools. The plan is only as good as the remaining-grams numbers you enter; leave a
   few grams of margin on overnight jobs.
 
@@ -143,6 +154,7 @@ assets/styles.css
 samples/              demo G-code files
 tools/make-samples.mjs  regenerates the samples
 tests/core.test.mjs
+tests/app.test.mjs
 ```
 
 ## License

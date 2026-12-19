@@ -41,7 +41,7 @@
   <div class="grid">
     <section class="panel controls" aria-label="Spool setup">
       <h2>1 · Spools loaded on the U1</h2>
-      <p class="hint">T is not necessarily the physical head — set each filament's physical head with the picker (Snapmaker Orca / touchscreen may remap). Remaining grams = the spool loaded on the picked head for that filament. Weigh the spool and subtract the empty-spool weight, or estimate from the slicer history.</p>
+      <p class="hint">T is not necessarily the physical head — the firmware maps T0–T31 to heads at print start, so set each filament's physical head with the picker (T0–T3 default to Heads 1–4; T4+ starts unassigned and is not planned until picked). Remaining grams = the spool loaded on the picked head for that filament. Weigh the spool and subtract the empty-spool weight, or estimate from the slicer history.</p>
       <div id="heads"></div>
 
       <h2 class="spaced">2 · Spare &amp; leftover spools</h2>
@@ -57,8 +57,8 @@
         </select>
       </label>
       <label class="opt check"><input type="checkbox" id="opt-strict-color"> Require exact colour match for relays</label>
-      <label class="opt">Est. firmware purge per swap (mm, owner-reported; 0 = none)
-        <input type="number" id="opt-purge" value="180" min="0" step="10">
+      <label class="opt">Est. purge off the new spool per swap (mm; firmware v2.2.0 lengths, not hardware-validated; 0 = no firmware allowances)
+        <input type="number" id="opt-purge" value="130" min="0" step="10">
       </label>
       <label class="opt">Filament price (per kg, for cost readout)
         <input type="number" id="opt-price" value="22" min="0" step="1">
@@ -89,7 +89,7 @@
     <h2>How it works</h2>
     <div class="how-grid">
       <article><span>1</span><h3>Parse</h3><p>Peak net extrusion is tracked per toolhead (a park retract that is never deretracted still counts against the spool), across absolute/relative E modes, G92 resets and prime-tower segments — then converted to grams with real material densities, preferring the slicer's own footer totals.</p></article>
-      <article><span>2</span><h3>Optimise</h3><p>Every compatible assignment of your spare spools to the four heads is searched. The winner minimises uncovered grams first, then pauses, then colour mismatches, then waste. Each swap reserves an estimated ~180&nbsp;mm firmware purge (~0.54&nbsp;g PLA, owner-reported, not hardware-validated by us) from the new spool.</p></article>
+      <article><span>2</span><h3>Optimise</h3><p>Every compatible assignment of your spare spools to the four heads is searched. The winner minimises uncovered grams first, then pauses, then colour mismatches, then waste. Firmware lengths (v2.2.0 source, not yet weighed or hardware-validated by us) are reserved by spool: 20&nbsp;mm first-use pre-extrude on every used filament's need, 30&nbsp;mm unload off the old spool per swap, and an estimated ~130&nbsp;mm purge (~0.39&nbsp;g PLA) off the new spool.</p></article>
       <article><span>3</span><h3>Relay</h3><p>Each swap is scheduled at the exact layer boundary where capacity runs out, and written into the exported G-code with an on-screen <code>M117</code> prompt naming the spool to load.</p></article>
     </div>
   </section>
@@ -100,7 +100,7 @@
       <li><strong>Why four heads change everything:</strong> on a single-nozzle AMS machine one spool feeds everything; on the U1 four spools drain in parallel at different rates, so “total filament” hides four independent runout risks.</li>
       <li><strong>Compatibility rules:</strong> same material family (PLA ≠ PETG), nozzle-temperature window within 20 °C, optional exact-colour requirement. Incompatible spares are reported, never silently assigned.</li>
       <li><strong>Verified logic:</strong> the parser/planner core is dependency-free and covered by unit tests (<code>npm test</code>) — including retraction accounting, absolute-E resets, runout interpolation and assignment optimality on known cases.</li>
-      <li><strong>Honest limits:</strong> built and tested without a physical U1, against Snapmaker Orca-style G-code and bundled demo files (synthetic planner fixtures, not printable slices — validate on a small file you sliced yourself). Layer numbers are 1-based; relays pause before the layer that would run dry. Print-time estimates come from feedrates and ignore acceleration. Tool numbers are as sliced and T is not necessarily the physical head — set the head picker per filament and verify the mapping before printing (SpoolRelay does not add new M25 — a U1 owner reports it is not safe on the U1 — and comments out any M25 already in the source file on export; prime tower is a parsed estimate, not a slicer-footer figure); files with more than four colours (T4+) are parsed and warned about, not planned as U1 heads.</li>
+      <li><strong>Honest limits:</strong> built and tested without a physical U1, against Snapmaker Orca-style G-code and bundled demo files (synthetic planner fixtures, not printable slices — validate on a small file you sliced yourself). Layer numbers are 1-based; relays pause before the layer that would run dry. Print-time estimates come from feedrates and ignore acceleration. Tool numbers are as sliced and T is not necessarily the physical head — set the head picker per filament and verify the mapping before printing (SpoolRelay does not add new M25 — a U1 owner reports it is not safe on the U1 — and comments out any M25 already in the source file on export; prime tower is a parsed estimate, not a slicer-footer figure); files with more than four colours (T4+) get a picker row per filament — unassigned filaments are warned about and not planned until a head is picked, and two used filaments picked onto the same head block export (shared-head spool-swap sequencing is not modelled).</li>
     </ul>
   </section>
 </main>
