@@ -1,6 +1,6 @@
 import {
   MATERIALS, parseGcode, consumptionCurve, planRelay, insertPauses,
-  mmToGrams, gramsToMm, formatDuration, filamentWarnings,
+  mmToGrams, gramsToMm, formatDuration, filamentWarnings, suggestHeadAssignments,
 } from "./core.js";
 
 const TOOL_COLORS = ["#38bdf8", "#fb923c", "#2dd4bf", "#e7e5e4"];
@@ -102,6 +102,10 @@ function materialOptions(selected) {
 }
 
 function renderHeads() {
+  // Only filaments the print uses get a row (Kuzuri, 20 Dec): a
+  // file can list 10 filaments with 5 used, and unused T0–T3 rows
+  // at 0 g buried the real ones. Skipped filaments are named in
+  // one line under the list instead.
   $("heads").innerHTML = state.heads.map((h) => `
     <div class="head-row">
       <div class="head-tag" data-tag="${h.tool}" style="background:${toolColor(h)};color:${tagTextColor(toolColor(h))}">${headLabel(h.tool, h.physicalHead)}</div>
@@ -109,9 +113,12 @@ function renderHeads() {
         <label>Colour<input data-head="${h.tool}" data-field="color" value="${esc(h.color)}"></label>
         <label>Material<select data-head="${h.tool}" data-field="material">${materialOptions(h.material)}</select></label>
         <label>Physical head<select data-head="${h.tool}" data-field="physicalHead"><option value="" ${h.physicalHead === null ? "selected" : ""}>Unassigned</option>${[1,2,3,4].map((n) => `<option value="${n}" ${n === h.physicalHead ? "selected" : ""}>Head ${n}</option>`).join("")}</select></label>
+        <label>Left on its spool (g)<input type="number" min="0" step="1" data-head="${h.tool}" data-field="remainingGrams" value="${h.remainingGrams}"></label>
       </div>
-      <label>Left (g)<input type="number" min="0" step="1" data-head="${h.tool}" data-field="remainingGrams" value="${h.remainingGrams}"></label>
-    </div>`).join("");
+    </div>`).join("") +
+    (state.skippedTools?.length
+      ? `<p class="hint skipped">Skipped unused filaments: ${state.skippedTools.map((t) => "T" + t).join(", ")} (0 g in this G-code).</p>`
+      : "");
   document.querySelectorAll("[data-head]").forEach((el) => {
     el.addEventListener("input", () => {
       const h = state.heads.find((x) => x.tool === Number(el.dataset.head));
@@ -179,6 +186,9 @@ function buildHeads() {
     // default that could reject a compatible spare.
     const tempC = toolInfo ? toolInfo.tempC : h.tempC;
     return { ...h, tempC, needGrams, density: toolInfo?.density ?? null,
+      firstLayer: toolInfo?.firstLayer ?? null, lastLayer: toolInfo?.lastLayer ?? null,
+      firstExtrusionLine: toolInfo?.firstExtrusionLine ?? null,
+      lastExtrusionLine: toolInfo?.lastExtrusionLine ?? null,
       curve: consumptionCurve(state.parsed, h.tool, h.material) };
   });
 }
@@ -222,7 +232,7 @@ function update() {
   // pass NaN so the core falls back to the firmware v2.2.0 lengths.
   // Only an explicit 0 disables all firmware allowances.
   const purgeRaw = String($("opt-purge").value ?? "").trim();
-  const plan = planRelay(heads, state.spares, { strictColor: $("opt-strict-color").checked, purgeMmPerSwap: purgeRaw === "" ? NaN : Number(purgeRaw) });
+  const plan = planRelay(heads, state.spares, { strictColor: $("opt-strict-color").checked, purgeMmPerSwap: purgeRaw === "" ? NaN : Number(purgeRaw), existingPauses: state.parsed.existingPauses || [], printByObject: Boolean(state.parsed.printByObject) });
   state.plan = plan;
   state.currentHeads = heads;
   const price = Math.max(0, Number($("opt-price").value) || 0);
@@ -320,7 +330,9 @@ function update() {
     const need = Math.max(hp.needGrams, 0.01);
     const loadedPct = Math.min(100, (hp.remainingGrams / need) * 100);
     const sparePct = Math.min(100 - loadedPct, (hp.suppliedGrams / need) * 100);
-    const status = hp.needGrams <= 0.05 ? "Not used in this job"
+    const status = hp.physicalHead === null && hp.needGrams > 0
+      ? "⚠️ No head picked — not planned, not covered"
+      : hp.needGrams <= 0.05 ? "Not used in this job"
       : hp.deficitGrams <= 0 ? `✅ Covers it · ${hp.leftoverGrams.toFixed(0)} g left after`
       : hp.uncoveredGrams > 0.05 ? `⛔ Runs dry during layer ${hp.firstRunout?.layer ?? "?"} · ${hp.uncoveredGrams.toFixed(1)} g short`
       : `🔁 Runs dry during layer ${hp.firstRunout?.layer ?? "?"} · relay pauses before it`;
@@ -353,22 +365,19 @@ function update() {
     const direction = footerTotalG < plannedTotalG ? "below" : "above";
     allWarnings.push(`Slicer footer total (${footerTotalG.toFixed(2)} g) is ${direction} the planned filament sum (${plannedTotalG.toFixed(2)} g), so it was ignored and the parsed sum is shown instead.`);
   }
-  // Any used filament counts, however small: a ≤0.05 g filament
-  // picked onto the same head as another still cannot load.
-  const picked = heads.filter((h) => h.needGrams > 0 && h.physicalHead !== null).map((h) => h.physicalHead);
-  const dupHeads = [...new Set(picked.filter((n, i) => picked.indexOf(n) !== i))];
-  state.dupHeads = dupHeads;
-  if (dupHeads.length) {
-    allWarnings.push(`Two filaments are picked for the same physical head (${dupHeads.map((n) => "Head " + n).join(", ")}) — check the head picker; only one spool can load on a head.`);
-    // A duplicated head is not a warning-level issue: the plan
-    // cannot be executed as picked, so no green verdict and no
-    // export of any kind (G-code, job sheet, or copied summary).
+  // Two filaments on one head are fine when their layer spans do
+  // not overlap (shared-head swap, Kuzuri 20 Dec); overlapping
+  // spans cannot load at once, however small the filament, so
+  // that blocks every export until the picker is fixed.
+  state.sharedConflicts = plan.sharedConflicts || [];
+  if (state.sharedConflicts.length) {
+    const names = state.sharedConflicts.map((c) => `Head ${c.head} (T${c.outTool} + T${c.inTool})`).join(", ");
     state.exportBlockReasons.push(
-      `Two filaments are picked for the same physical head (${dupHeads.map((n) => "Head " + n).join(", ")}) — fix the head picker before exporting.`);
+      `Filaments picked for the same physical head overlap in layers (${names}) — fix the head picker before exporting.`);
     state.planValid = false;
     $("verdict").className = "bad";
-    $("verdict").innerHTML = `<b>⚠️ Two filaments are picked for the same physical head (${dupHeads.map((n) => "Head " + n).join(", ")}).</b>
-       Only one spool can load on a head — fix the head picker before trusting or exporting this plan.`;
+    $("verdict").innerHTML = `<b>⚠️ Filaments on the same physical head overlap in layers (${names}).</b>
+       They print at the same heights, so no spool swap can separate them — fix the head picker before trusting or exporting this plan.`;
   }
   if (unassigned.length) {
     allWarnings.push(`${unassignedLabel} unassigned — pick a physical head for ${unassigned.length > 1 ? "each" : "it"} in the head picker; unassigned filaments are not planned and exports are blocked.`);
@@ -381,22 +390,23 @@ function loadGcode(name, text) {
   state.fileName = name;
   state.gcodeText = text;
   state.parsed = parseGcode(text);
-  // One row per filament: T0–T3 always, plus every used T4+ filament
-  // (the firmware maps T4–T31 to a head at print start, so each needs
-  // its own picker row). Colours/materials come from the file's
-  // settings block, not demo defaults; remaining grams carry over by
-  // tool, but head mapping is per-file and resets: T0–T3 default to
-  // Heads 1–4, T4+ starts unassigned until picked.
+  // One row per USED filament (Kuzuri, 20 Dec): unused filaments
+  // are hidden and named in one skipped line. Colours/materials
+  // come from the file's settings block, not demo defaults;
+  // remaining grams carry over by tool, but head mapping is
+  // per-file and resets to a suggestion from the layer spans
+  // (shared heads included); filaments no head can take start
+  // unassigned — warned, not planned, export blocked.
   const previous = new Map(state.heads.map((h) => [h.tool, h]));
-  const extraUsed = state.parsed.tools
-    .filter((t) => t.tool > 3 && t.used)
-    .map((t) => t.tool);
-  state.heads = [0, 1, 2, 3, ...extraUsed].map((tool) => {
+  const usedTools = state.parsed.tools.filter((t) => t.used);
+  state.skippedTools = state.parsed.tools.filter((t) => !t.used).map((t) => t.tool);
+  const suggested = suggestHeadAssignments(usedTools);
+  state.heads = usedTools.map((info) => {
+    const tool = info.tool;
     const prev = previous.get(tool);
-    const info = state.parsed.tools.find((t) => t.tool === tool);
     return {
       tool,
-      physicalHead: tool <= 3 ? tool + 1 : null,
+      physicalHead: suggested[tool] ?? null,
       remainingGrams: prev?.remainingGrams ?? 0,
       material: info?.materialType && MATERIALS[info.materialType]
         ? info.materialType : prev?.material || "PLA",
@@ -428,10 +438,12 @@ function jobSheet() {
       (hp.uncoveredGrams > 0.05 ? ` — ⚠️ ${hp.uncoveredGrams.toFixed(1)} g SHORT` : ""); }),
     ``, `## Pause schedule`, ``,
     ...(plan.pauses.length
-      ? plan.pauses.map((p, i) => `${i + 1}. Before layer ${p.layer} (~${formatDuration(p.timeSec)} in): load "${p.spareLabel}" on ${headLabel(p.tool, p.physicalHead)} (est. ~${p.purgeGrams.toFixed(2)} g purge off the new spool, ~${p.unloadGrams.toFixed(2)} g unload off the old spool; firmware v2.2.0 lengths, not hardware-validated)`)
+      ? plan.pauses.map((p, i) => p.kind === "shared-swap"
+        ? `${i + 1}. Before layer ${p.layer} (~${formatDuration(p.timeSec)} in): shared-head swap on Head ${p.physicalHead} — unload T${p.outgoingTool}, load "${p.spareLabel}" (T${p.tool})${p.existingPause ? " at the pause already in the file" : ""} (est. ~${p.purgeGrams.toFixed(2)} g load/resume purge off the incoming spool, ~${p.unloadGrams.toFixed(2)} g unload off the outgoing spool; firmware v2.2.0 lengths, not hardware-validated)`
+        : `${i + 1}. Before layer ${p.layer} (~${formatDuration(p.timeSec)} in): load "${p.spareLabel}" on ${headLabel(p.tool, p.physicalHead)} (est. ~${p.purgeGrams.toFixed(2)} g purge off the new spool, ~${p.unloadGrams.toFixed(2)} g unload off the old spool; firmware v2.2.0 lengths, not hardware-validated)`)
       : ["No pauses needed."]),
-    ...(state.dupHeads?.length
-      ? [``, `⚠️ Two filaments are picked for the same physical head (${state.dupHeads.map((n) => "Head " + n).join(", ")}) — this plan cannot be executed as picked.`]
+    ...(state.sharedConflicts?.length
+      ? [``, `⚠️ Filaments on the same physical head overlap in layers (${state.sharedConflicts.map((c) => `Head ${c.head}: T${c.outTool} + T${c.inTool}`).join(", ")}) — this plan cannot be executed as picked.`]
       : []),
     ...(state.unassignedTools?.length
       ? [``, `⚠️ ${state.unassignedTools.map((t) => "T" + t.tool).join(", ")} unassigned — no physical head picked, NOT covered by this plan.`]

@@ -28,8 +28,10 @@ export const FILAMENT_DIAMETER_MM = 1.75;
 // (not weighed or hardware-validated by us — the planner reserves
 // them and labels them as estimates wherever shown). Attribution
 // matters, because each length comes off a different spool:
-//  - FIRST_USE: 20 mm pre-extrude, once per filament per print, so
-//    it belongs on every used filament's need from the start;
+//  - FIRST_USE: 20 mm pre-extrude, once per filament per print, at
+//    that filament's first tool change (not layer 1 — Kuzuri,
+//    20 Dec: shifting the whole curve from the start paused a
+//    layer-25 filament "before layer 1");
 //  - UNLOAD: 30 mm extruded off the OLD spool when it is swapped out;
 //  - PURGE: ~130 mm off the NEW spool on a relay swap before
 //    printing resumes (≈0.39 g for PLA).
@@ -99,7 +101,8 @@ export function parseGcode(text) {
   const lines = text.split(/\r?\n/);
   const tools = new Map(); // tool -> { netMm, peakMm, ePos, changes, tempC }
   const toolState = (t) => {
-    if (!tools.has(t)) tools.set(t, { netMm: 0, peakMm: 0, ePos: 0, changes: 0, tempC: null });
+    if (!tools.has(t)) tools.set(t, { netMm: 0, peakMm: 0, ePos: 0, changes: 0, tempC: null,
+      firstLayer: null, lastLayer: null, firstExtrusionLine: null, lastExtrusionLine: null });
     return tools.get(t);
   };
 
@@ -161,6 +164,10 @@ export function parseGcode(text) {
   // Retract debt per tool, for E-only prime accounting below.
   const retractDebtByTool = {};
   let sourceM25Count = 0;
+  // Pauses already in the file (M600 / PAUSE): a shared-head swap
+  // whose window contains one reuses it instead of adding another
+  // (Kuzuri, 20 Dec — Snorca writes M600 wherever he adds a pause).
+  const existingPauses = [];
   const layers = []; // { index, z, line, timeSec, cumMm: {tool: mm} }
   const metadata = {};
   let toolchanges = 0;
@@ -195,10 +202,11 @@ export function parseGcode(text) {
 
   // Apply one commanded E delta (straight move or arc): the spool
   // loses delta × flow factor, while ePos stays in commanded units.
-  // Prime-tower accounting is signed, not positive-only: a
-  // retract/deretract pair inside the tower segment otherwise counted
-  // the deretract as new tower filament (10 mm reported as 10.8 mm).
-  const applyExtrusion = (lineNo, delta, dist) => {
+  // Prime-tower accounting follows Orca/Snorca (Kuzuri, 20 Dec):
+  // only positive E on XY moves counts; wipe retracts on travel
+  // moves are ignored, not subtracted. Signed counting read his
+  // tower as 2.20 g against Snorca's 2.25 g.
+  const applyExtrusion = (lineNo, delta, dist, xyDist = dist) => {
     const area = volumetricArea(currentTool);
     const actual = (delta * flowFactor(currentTool)) / (area || 1);
     // E-only moves (retract/deretract/prime) take real time at the
@@ -210,19 +218,30 @@ export function parseGcode(text) {
     const st = toolState(currentTool);
     st.netMm += actual;
     if (st.netMm > st.peakMm) st.peakMm = st.netMm;
+    if (actual > 0) {
+      // Exact first/last layer per filament (we have the G-code, so
+      // unlike any2orca's 3MF estimate these are not guesses) —
+      // the shared-head swap planner keys off them.
+      const layer = Math.max(1, layerIndex);
+      if (st.firstLayer === null) { st.firstLayer = layer; st.firstExtrusionLine = lineNo; }
+      st.lastLayer = layer;
+      st.lastExtrusionLine = lineNo;
+    }
     // E-only prime: a CP TOOLCHANGE prime can be a pure E move at
     // the park position, so excluding every E-only move undercounts
     // prime. But an E-only unretract straddling the tower boundary
     // is retract debt being repaid, not new tower filament —
     // counting it credited ~10 mm of phantom tower per toolchange.
     // So E-only extrusion counts as prime only past the tool's
-    // outstanding retract debt; XY tower moves count signed as
-    // before (a wipe retract on an XY move nets off).
+    // outstanding retract debt (an E-only retract/deretract pair
+    // inside the tower still cancels; an XY pair does not, which
+    // matches Orca's positive-only XY accounting); XY tower moves
+    // count positive E only, Z-only moves are not tower moves.
     const debt = retractDebtByTool[currentTool] || 0;
     if (actual < 0) retractDebtByTool[currentTool] = debt - actual;
     else if (actual > 0) retractDebtByTool[currentTool] = Math.max(0, debt - actual);
     if (inPrimeTower() && actual !== 0) {
-      const primeMm = dist > 0 ? actual : Math.max(0, actual - debt);
+      const primeMm = xyDist > 0 ? Math.max(0, actual) : Math.max(0, actual - debt);
       if (primeMm !== 0) {
         primeTowerMm += primeMm;
         primeTowerMmByTool[currentTool] = (primeTowerMmByTool[currentTool] || 0) + primeMm;
@@ -247,7 +266,7 @@ export function parseGcode(text) {
     // ("; filament_colour = #FFFFFF;#FEC600;..."), so a settings
     // comment must be read whole, not cut at its first ';'.
     const wholeComment = raw.trimStart().startsWith(";") ? raw.trimStart().slice(1).trim() : "";
-    const isSettings = /^(filament_colour|extruder_colour|filament_type|filament_density|filament_diameter|filament_settings_id)\s*=/.test(wholeComment);
+    const isSettings = /^(filament_colour|extruder_colour|filament_type|filament_density|filament_diameter|filament_settings_id|print_sequence)\s*=/.test(wholeComment);
     const comment = isSettings ? wholeComment : (semi >= 0 ? raw.slice(semi + 1).trim() : "");
 
     if (comment) {
@@ -325,6 +344,12 @@ export function parseGcode(text) {
         towerFlags.wipe = true;
       } else if (/^WIPE[ _]TOWER[ _]END\b/.test(lc)) {
         towerFlags.wipe = false;
+        // The TYPE:Prime tower flag must not outlive the tower:
+        // the wipe on the way out (WIPE_START, G1 X.. Y.. E-.4)
+        // was charged to the tower on almost every block of
+        // Kuzuri's file (~105 lines, ~0.04 g). A later TYPE:
+        // marker re-arms it if another tower segment follows.
+        towerFlags.type = false;
       } else if (/^CP[ _]EMPTY[ _]GRID[ _]START\b/.test(lc)) {
         towerFlags.emptyGrid = true;
       } else if (/^CP[ _]EMPTY[ _]GRID[ _]END\b/.test(lc)) {
@@ -347,7 +372,7 @@ export function parseGcode(text) {
       }
       // slicer metadata, e.g. "; filament used [g] = 12.3, 4.5"
       const meta = comment.match(/^([a-z_ ]+\[[a-z]+\]|[a-z_]+)\s*=\s*(.+)$/i);
-      if (meta && /filament|total|estimated|extruder_colour|prime|wipe/i.test(meta[1])) {
+      if (meta && /filament|total|estimated|extruder_colour|prime|wipe|print_sequence/i.test(meta[1])) {
         metadata[meta[1].trim().toLowerCase()] = meta[2].trim();
       }
     }
@@ -357,6 +382,9 @@ export function parseGcode(text) {
     // insertPauses — SpoolRelay never adds a new M25, and must not
     // silently pass an existing one through either.
     if (/^M25(?![\d.])/.test(code)) sourceM25Count++;
+    if (/^(?:M600(?![\d.])|PAUSE(?:\s|$))/.test(code)) {
+      existingPauses.push({ layer: Math.max(1, layerIndex), line: i, command: code.split(/\s/)[0] });
+    }
 
     const toolMatch = code.match(TOOL_RE);
     if (toolMatch) {
@@ -456,6 +484,7 @@ export function parseGcode(text) {
       const ny = p.Y !== undefined ? (absoluteXYZ ? p.Y : pos.y + p.Y) : pos.y;
       const nz = p.Z !== undefined ? (absoluteXYZ ? p.Z : pos.z + p.Z) : pos.z;
       const dist = Math.hypot(nx - pos.x, ny - pos.y, nz - pos.z);
+      const xyDist = Math.hypot(nx - pos.x, ny - pos.y);
       if (dist > 0) timeSec += (dist / (feedMmMin * speedFactor)) * 60;
       pos = { x: nx, y: ny, z: nz };
       if (p.E !== undefined) {
@@ -466,7 +495,7 @@ export function parseGcode(text) {
         // (M82/G90 after M83/G91) recount the relative extrusion —
         // 15 mm relative then absolute E20 read as 35 mm, not 20.
         if (absoluteE()) s.ePos = p.E; else s.ePos += p.E;
-        applyExtrusion(i, delta, dist);
+        applyExtrusion(i, delta, dist, xyDist);
       }
       continue;
     }
@@ -513,7 +542,7 @@ export function parseGcode(text) {
         // (M82/G90 after M83/G91) recount the relative extrusion —
         // 15 mm relative then absolute E20 read as 35 mm, not 20.
         if (absoluteE()) s.ePos = p.E; else s.ePos += p.E;
-        applyExtrusion(i, delta, dist);
+        applyExtrusion(i, delta, dist, arcLen);
       }
     }
   }
@@ -577,6 +606,8 @@ export function parseGcode(text) {
         ? slicerGrams[tool] : null;
       return {
         tool, filamentMm, changes: s.changes, tempC: s.tempC,
+        firstLayer: s.firstLayer, lastLayer: s.lastLayer,
+        firstExtrusionLine: s.firstExtrusionLine, lastExtrusionLine: s.lastExtrusionLine,
         color: colours[tool] || null,
         materialType: types[tool] || null,
         density: densities[tool] > 0 ? densities[tool] : null,
@@ -664,6 +695,10 @@ export function parseGcode(text) {
     slicerTotalGramsRejected,
     slicerPrimeTowerGrams,
     sourceM25Count,
+    existingPauses,
+    // Print-by-object: the slicer applies no pauses there, so a
+    // shared-head swap cannot be planned (Kuzuri, 20 Dec).
+    printByObject: /by[ _]?object/i.test(metadata["print_sequence"] || ""),
     primeTowerMm: Math.max(0, primeTowerMm),
     primeTowerMmByTool: Object.fromEntries(
       Object.entries(primeTowerMmByTool).map(([t, mm]) => [t, Math.max(0, mm)])
@@ -701,12 +736,16 @@ export function filamentWarnings(parsed) {
   const extra = used.filter((t) => t.tool > 3);
   if (extra.length) warnings.push(
     `This file uses ${extra.map((t) => "T" + t.tool).join(", ")} beyond the U1's four heads. ` +
-    `The firmware maps T4–T31 to a physical head at print start, so pick that head for each ` +
-    `such filament in the head picker — unassigned filaments are warned about and not planned ` +
-    `(via Fluidd, T4+ reportedly prints from head 1 instead).`);
+    `The firmware maps T4–T31 to a physical head at print start, so check each such ` +
+    `filament's head in the picker (a suggested head is pre-filled when the layer spans ` +
+    `allow one; unassigned filaments are warned about and not planned) and set the same ` +
+    `mapping on the printer (via Fluidd, T4+ reportedly prints from head 1 instead).`);
   const unused = (parsed.tools || []).filter((t) => !t.used && t.slicerGrams === 0);
   if (unused.length) warnings.push(
     `${unused.map((t) => "T" + t.tool).join(", ")} listed at 0 g by the slicer — marked unused and excluded from the relay plan.`);
+  if (parsed.printByObject) warnings.push(
+    `This file is sliced print-by-object (print_sequence), where the slicer applies no ` +
+    `pauses — shared-head spool swaps cannot be planned for it.`);
   if (parsed.sourceM25Count > 0) warnings.push(
     `This source file contains ${parsed.sourceM25Count} M25 command${parsed.sourceM25Count > 1 ? "s" : ""}, ` +
     `which a U1 owner reports is not safe on the U1. SpoolRelay does not add new M25, and exported ` +
@@ -734,8 +773,13 @@ export function runoutPoint(curve, capacityGrams) {
   // !(x > 0), not x <= 0: a NaN capacity (bad input upstream) must
   // pause at the top, not silently read as "covers the whole job".
   if (!(capacityGrams > 0)) {
-    const first = curve[0];
-    return { layer: first.layer, fraction: 0, timeSec: first.timeSec, runoutTimeSec: first.timeSec, line: first.line, startGrams: first.grams };
+    // Empty spool: pause before the layer where consumption first
+    // rises, not blindly at layer 1 — a filament that first prints
+    // at layer 25 (first-use pre-extrude included) pauses before
+    // layer 25 (Kuzuri, 20 Dec). NaN capacity lands here too.
+    const i = curve.findIndex((pt) => pt.grams > 0);
+    const start = i > 0 ? curve[i - 1] : curve[0];
+    return { layer: start.layer, fraction: 0, timeSec: start.timeSec, runoutTimeSec: start.timeSec, line: start.line, startGrams: start.grams };
   }
   for (let i = 0; i < curve.length; i++) {
     if (curve[i].grams > capacityGrams) {
@@ -789,6 +833,53 @@ export function compatibility(spare, head, { strictColor = false, maxTempDeltaC 
 }
 
 /**
+ * Suggest a physical head (1–4) for every used filament, or null
+ * when more than four print at once and no assignment exists.
+ *
+ * Algorithm adapted from Kuzuri's any2orca `planFilamentSwaps()`
+ * (packages/core, MIT — see THIRD_PARTY_NOTICES.md), with his
+ * permission (forum PM, 20 Dec 2026): take filaments by first
+ * layer; the first four get a head each; each later one goes to
+ * the head whose filament finished earliest, as long as it
+ * finished before this one starts. We have the G-code, so first/
+ * last layers are exact. One local tweak: a filament prefers its
+ * identity head (T0→Head 1 …) while that head is still free, so
+ * ordinary ≤4-colour files keep the mapping users expect.
+ *
+ * filaments: [{ tool, firstLayer, lastLayer }] (used only).
+ * Returns { [tool]: headOrNull }.
+ */
+export function suggestHeadAssignments(filaments) {
+  const spans = (filaments || []).map((f) => ({
+    tool: f.tool,
+    first: Number.isInteger(f.firstLayer) && f.firstLayer >= 1 ? f.firstLayer : 1,
+    last: Number.isInteger(f.lastLayer) && f.lastLayer >= 1 ? f.lastLayer : Infinity,
+  })).sort((a, b) => a.first - b.first || a.tool - b.tool);
+  const heads = [null, null, null, null]; // head-1 -> last span on it
+  const out = {};
+  for (const span of spans) {
+    let pick = -1;
+    const identity = span.tool >= 0 && span.tool <= 3 ? span.tool : -1;
+    if (identity >= 0 && heads[identity] === null) pick = identity;
+    else if (heads.some((h) => h === null)) pick = heads.indexOf(null);
+    else {
+      // Shared head: earliest-finishing filament that ended before
+      // this one starts (widest pause window), as in any2orca.
+      let bestEnd = Infinity;
+      heads.forEach((last, i) => {
+        if (last && last.last < span.first && last.last < bestEnd) {
+          bestEnd = last.last; pick = i;
+        }
+      });
+    }
+    if (pick < 0) { out[span.tool] = null; continue; }
+    heads[pick] = span;
+    out[span.tool] = pick + 1;
+  }
+  return out;
+}
+
+/**
  * Plan spare-spool relays for all heads.
  *
  * heads:  [{ tool, needGrams, remainingGrams, material, color, tempC, curve }]
@@ -833,17 +924,81 @@ export function planRelay(heads, spares, options = {}) {
   // waste/leftover in the UI. NaN reads as 0 (an unknown remaining is
   // an empty spool — fail-safe, pause at the top); Infinity clamps.
   const grams = (v) => (Number.isNaN(v) ? 0 : Math.min(1e6, Math.max(0, v || 0)));
+  // Shared-head swaps (Kuzuri, 20 Dec): two used filaments picked
+  // onto one physical head are plannable when their layer spans do
+  // not overlap — the outgoing filament finishes, a pause swaps
+  // the spool, the incoming one prints. Overlapping spans on one
+  // head are a hard conflict (more than four filaments at once).
+  // Swap cost, firmware lengths: unloadMm off the outgoing spool,
+  // and the purgeMmPerSwap estimate off the incoming spool
+  // (~110 mm load + 20 mm resume purge; the resume may in fact
+  // come off whichever head was printing at the pause, so charging
+  // it to the incoming spool is the conservative side). The
+  // incoming filament's first-use pre-extrude is already in its
+  // need, on top of this.
+  const spanOf = (h) => ({
+    first: Number.isInteger(h.firstLayer) && h.firstLayer >= 1 ? h.firstLayer : 1,
+    last: Number.isInteger(h.lastLayer) && h.lastLayer >= 1 ? h.lastLayer : Infinity,
+  });
+  const sharedGroups = new Map();
+  heads.forEach((h, i) => {
+    const head = resolveHead(h);
+    if (head === null || grams(h.needGrams) <= 0) return;
+    if (!sharedGroups.has(head)) sharedGroups.set(head, []);
+    sharedGroups.get(head).push(i);
+  });
+  const swapPairs = []; // { head, outIdx, inIdx, windowFirst, windowLast }
+  const sharedConflicts = [];
+  for (const [head, idxs] of sharedGroups) {
+    if (idxs.length < 2) continue;
+    const ordered = [...idxs].sort((a, b) =>
+      spanOf(heads[a]).first - spanOf(heads[b]).first || heads[a].tool - heads[b].tool);
+    for (let k = 1; k < ordered.length; k++) {
+      const outIdx = ordered[k - 1], inIdx = ordered[k];
+      const outSpan = spanOf(heads[outIdx]), inSpan = spanOf(heads[inIdx]);
+      if (inSpan.first > outSpan.last && !options.printByObject) {
+        swapPairs.push({ head, outIdx, inIdx,
+          windowFirst: outSpan.last + 1, windowLast: inSpan.first });
+      } else {
+        sharedConflicts.push({ head, outTool: heads[outIdx].tool, inTool: heads[inIdx].tool,
+          outLast: outSpan.last, inFirst: inSpan.first,
+          printByObject: Boolean(options.printByObject) && inSpan.first > outSpan.last });
+      }
+    }
+  }
+  const sharedLoadGrams = heads.map((h, i) =>
+    swapPairs.some((sp) => sp.inIdx === i)
+      ? mmToGrams(purgeMmPerSwap, h.material, h.density) : 0);
+  const sharedUnloadGrams = heads.map((h, i) =>
+    swapPairs.some((sp) => sp.outIdx === i)
+      ? mmToGrams(unloadMm, h.material, h.density) : 0);
+
   // First-use pre-extrude belongs on every used filament's need
-  // from the start (once per filament per print, not per swap):
-  // need and curve both shift by it, so a spool that only just
-  // covers the slicer grams is not called feasible. Unused
-  // filaments (need 0) get no pre-extrude.
+  // (once per filament per print, not per swap), but it is
+  // consumed at the filament's first tool change, not at layer 1
+  // (Kuzuri, 20 Dec): the curve shifts only from the first point
+  // where consumption has actually risen, so a layer-25 filament
+  // on 0 g pauses before layer 25. Unused filaments (need 0) get
+  // no pre-extrude. Shared-swap load/unload shift likewise: load
+  // from the incoming filament's first consumption, unload at the
+  // end of the outgoing filament's span.
   const firstUseGrams = heads.map((h) => grams(h.needGrams) > 0
     ? mmToGrams(firstUseMm, h.material, h.density) : 0);
-  const needs = heads.map((h, i) => grams(h.needGrams) + firstUseGrams[i]);
-  const curves = heads.map((h, i) => (h.curve || []).map((pt) => ({
-    ...pt, grams: pt.grams + firstUseGrams[i],
-  })));
+  const needs = heads.map((h, i) => grams(h.needGrams) + firstUseGrams[i]
+    + sharedLoadGrams[i] + sharedUnloadGrams[i]);
+  const curves = heads.map((h, i) => {
+    const raw = h.curve || [];
+    const span = spanOf(h);
+    return raw.map((pt, idx) => {
+      let g = pt.grams;
+      if (pt.grams > 0) g += firstUseGrams[i] + sharedLoadGrams[i];
+      else if (sharedLoadGrams[i] && pt.layer > span.first) g += sharedLoadGrams[i];
+      if (sharedUnloadGrams[i] && (pt.layer > span.last || idx === raw.length - 1)) {
+        g += sharedUnloadGrams[i];
+      }
+      return { ...pt, grams: g };
+    });
+  });
   const remainings = heads.map((h) => grams(h.remainingGrams));
   const deficits = heads.map((h, i) => Math.max(0, needs[i] - remainings[i]));
   // Normalize every spare through grams(), not just non-finite ones:
@@ -934,8 +1089,19 @@ export function planRelay(heads, spares, options = {}) {
       }
       const unloadHeadGrams = mmToGrams(unloadMm, h.material, h.density);
       const tailGrams = Math.max(0, oldSupplyAt - at.startGrams);
-      const unloadShortfallGrams = Math.max(0, unloadHeadGrams - tailGrams);
+      // Relay at a shared-head swap stop: the spare is loaded
+      // INSTEAD of the incoming spool, so the load/resume purge
+      // already reserved in this filament's need (sharedLoadGrams)
+      // is the one physical purge — deducting it again from the
+      // spare, plus an unload shortfall for a spool that was never
+      // loaded, double-charged ~160 mm (checker, 20 Dec). The
+      // outgoing spool's unload is reserved on its own need.
+      const atSwapStop = sharedLoadGrams[headIdx] > 0 && events.length === 0 &&
+        at.layer === spanOf(h).first;
+      const unloadShortfallGrams = atSwapStop ? 0
+        : Math.max(0, unloadHeadGrams - tailGrams);
       const event = {
+        kind: "relay",
         tool: h.tool,
         // Carry the user-picked physical head so every label/export
         // names the head to actually load (T may be remapped).
@@ -979,7 +1145,7 @@ export function planRelay(heads, spares, options = {}) {
       // here; a same-line successor replaces this event, so its own
       // shortfall is recomputed against the same old spool.
       const spareMm = gramsToMm(spare.grams, spare.material);
-      const usableMm = Math.max(0, spareMm - purgeMmPerSwap);
+      const usableMm = Math.max(0, spareMm - (atSwapStop ? 0 : purgeMmPerSwap));
       emptyAt = at.startGrams + mmToGrams(usableMm, h.material, h.density)
         - unloadShortfallGrams;
       currentMaterial = spare.material;
@@ -1134,7 +1300,66 @@ export function planRelay(heads, spares, options = {}) {
     };
   });
 
-  pauses.sort((a, b) => (a.timeSec ?? Infinity) - (b.timeSec ?? Infinity));
+  // Shared-head swap pauses: one per sequential pair, in its
+  // window (after the outgoing filament's last layer, up to the
+  // incoming one's first). An existing M600/PAUSE between the
+  // outgoing filament's last extrusion and the incoming one's
+  // first is reused (prompt only, no second pause command);
+  // otherwise the pause lands before the incoming first layer.
+  const existingPauses = Array.isArray(options.existingPauses) ? options.existingPauses : [];
+  for (const sp of swapPairs) {
+    const outH = heads[sp.outIdx], inH = heads[sp.inIdx];
+    const label = inH.label || inH.color || `T${inH.tool} filament`;
+    const reuse = existingPauses.find((ep) =>
+      Number.isInteger(ep.line) &&
+      (outH.lastExtrusionLine == null || ep.line > outH.lastExtrusionLine) &&
+      (inH.firstExtrusionLine == null || ep.line < inH.firstExtrusionLine));
+    const curvePt = (curves[sp.inIdx] || []).find((pt) => pt.layer === sp.windowLast)
+      || (curves[sp.inIdx] || [])[0] || {};
+    // Report the reused pause where it actually is in the file,
+    // not at the end of the window.
+    const reusePt = reuse
+      ? (curves[sp.inIdx] || []).find((pt) => pt.layer === reuse.layer) : null;
+    const event = {
+      kind: "shared-swap",
+      tool: inH.tool,
+      outgoingTool: outH.tool,
+      physicalHead: sp.head,
+      spareLabel: label,
+      layer: reuse ? reuse.layer : sp.windowLast,
+      windowFirst: sp.windowFirst,
+      windowLast: sp.windowLast,
+      timeSec: (reusePt || curvePt).timeSec ?? 0,
+      line: reuse ? reuse.line : (curvePt.line ?? 0),
+      atGrams: 0,
+      purgeMm: purgeMmPerSwap,
+      purgeGrams: sharedLoadGrams[sp.inIdx],
+      unloadMm,
+      unloadGrams: sharedUnloadGrams[sp.outIdx],
+      unloadShortfallGrams: 0,
+      existingPause: Boolean(reuse),
+    };
+    // A relay pause on the same line+head supersedes the swap
+    // pause: the spare is loaded instead of the incoming spool,
+    // at the same stop (unload the outgoing spool first).
+    const relaySameStop = pauses.find((p) =>
+      p.kind === "relay" && p.layer === sp.windowLast && p.physicalHead === sp.head);
+    if (relaySameStop) {
+      relaySameStop.sharedSwapOutgoingTool = outH.tool;
+      if (reuse) {
+        // Stop at the pause already in the file and load the
+        // spare there; prompt only, no second pause command.
+        relaySameStop.line = event.line;
+        relaySameStop.layer = event.layer;
+        relaySameStop.timeSec = event.timeSec;
+        relaySameStop.existingPause = true;
+      }
+    } else {
+      pauses.push(event);
+    }
+  }
+  pauses.sort((a, b) => (a.line ?? Infinity) - (b.line ?? Infinity)
+    || (a.timeSec ?? Infinity) - (b.timeSec ?? Infinity));
   const warnings = [];
   if ((firstUseMm > 0 || unloadMm > 0 || purgeMmPerSwap > 0) &&
       headPlans.some((hp) => hp.needGrams > 0)) {
@@ -1155,6 +1380,21 @@ export function planRelay(heads, spares, options = {}) {
         `T${hp.tool} is not planned and no pause can name its head.`);
     }
   }
+  for (const c of sharedConflicts) {
+    warnings.push(c.printByObject
+      ? `Head ${c.head}: T${c.outTool} and T${c.inTool} would need a shared-head swap, but ` +
+        `this file is sliced print-by-object, where the slicer applies no pauses — no swap plan exists.`
+      : `Head ${c.head}: T${c.outTool} (prints to layer ${c.outLast === Infinity ? "?" : c.outLast}) and ` +
+        `T${c.inTool} (starts layer ${c.inFirst}) overlap, so they cannot share one head — ` +
+        `more than four filaments print at once here and no swap plan exists.`);
+  }
+  if (swapPairs.length) {
+    warnings.push(
+      `Shared-head swap planned: at print start the incoming filament is not loaded yet, ` +
+      `so put it on its head by hand when sending the print (the send screen matches ` +
+      `filaments by the loaded spools' colours). Print-by-object files get no swap plan, ` +
+      `since the slicer applies no pauses there.`);
+  }
   for (const hp of headPlans) {
     if (hp.uncoveredGrams > 0.05) {
       warnings.push(
@@ -1162,6 +1402,16 @@ export function planRelay(heads, spares, options = {}) {
       );
     }
   }
+  headPlans.forEach((hp, i) => {
+    if (hp.uncoveredGrams > 0.05 && sharedUnloadGrams[i] > 0 &&
+        hp.uncoveredGrams <= sharedUnloadGrams[i] + 0.05 && hp.events.length === 0) {
+      warnings.push(
+        `${hp.physicalHead ? "Head " + hp.physicalHead + " (T" + hp.tool + ")" : "T" + hp.tool} ` +
+        `covers its print; it is short only for the ${unloadMm} mm unload at the shared-head ` +
+        `swap (${hp.uncoveredGrams.toFixed(2)} g) — load a slightly fuller spool or accept ` +
+        `the unload may run the spool dry.`);
+    }
+  });
   for (const s of ignoredSpares) {
     warnings.push(`Spare "${s.label}" was not considered: only the first 10 spares are searched. Move it up the list to include it.`);
   }
@@ -1181,9 +1431,11 @@ export function planRelay(heads, spares, options = {}) {
     firstUseMm,
     unloadMm,
     purgeGrams: pauses.reduce((s, p) => s + p.purgeGrams, 0),
+    sharedSwaps: swapPairs.length,
+    sharedConflicts,
     uncoveredGrams: best.score[0],
     wasteGrams: best.score[3],
-    feasible: best.score[0] <= 0.05,
+    feasible: best.score[0] <= 0.05 && sharedConflicts.length === 0,
   };
 }
 
@@ -1231,13 +1483,32 @@ export function insertPauses(text, pauses, { command = "PAUSE" } = {}) {
         const head = Number.isInteger(p.physicalHead) && p.physicalHead >= 1 && p.physicalHead <= 4
           ? p.physicalHead : null;
         const where = head ? `Head ${head} (T${p.tool})` : `toolhead T${p.tool}`;
-        out.push(
-          `; --- U1 SpoolRelay: ${where} spool relay before layer ${p.layer} ---`,
-          `; Load spare spool "${label}" on ${where}, then resume.`,
-          `M117 Relay ${head ? `Head ${head} (T${p.tool})` : "T" + p.tool}: load ${label}`.slice(0, 60),
-          safeCommand,
-          `; --- end SpoolRelay pause ---`
-        );
+        if (p.kind === "shared-swap") {
+          // Two filaments share this head: unload the outgoing
+          // spool, load the incoming filament's spool. When the
+          // file already pauses in the swap window, only the
+          // prompt is added — no second pause command.
+          const outTool = Number.isInteger(p.outgoingTool) && p.outgoingTool >= 0
+            ? p.outgoingTool : null;
+          out.push(
+            `; --- U1 SpoolRelay: shared-head swap on ${where} before layer ${p.layer} ---`,
+            `; Unload T${outTool} spool from ${where}, load "${label}" (T${p.tool}), then resume.`,
+            `M117 Swap ${head ? `Head ${head}` : "T" + p.tool}: load T${p.tool} ${label}`.slice(0, 60),
+            ...(p.existingPause ? [`; (existing pause in this window is reused)`] : [safeCommand]),
+            `; --- end SpoolRelay pause ---`
+          );
+        } else {
+          const swapNote = Number.isInteger(p.sharedSwapOutgoingTool)
+            ? ` Unload the T${p.sharedSwapOutgoingTool} spool from this head first (shared-head swap).`
+            : "";
+          out.push(
+            `; --- U1 SpoolRelay: ${where} spool relay before layer ${p.layer} ---`,
+            `; Load spare spool "${label}" on ${where}, then resume.${swapNote}`,
+            `M117 Relay ${head ? `Head ${head} (T${p.tool})` : "T" + p.tool}: load ${label}`.slice(0, 60),
+            ...(p.existingPause ? [`; (existing pause in this window is reused)`] : [safeCommand]),
+            `; --- end SpoolRelay pause ---`
+          );
+        }
       }
     }
     if (i < lines.length) {

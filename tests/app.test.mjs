@@ -73,43 +73,41 @@ async function load(name, text) {
   return el("verdict");
 }
 
-test("verdict never claims success while T4+ is unassigned", async () => {
-  // T0 needs a covered ~0.3 g; T4 extrudes ~300 g and starts
-  // unassigned (firmware maps T4-T31 to a head at print start).
+test("verdict never claims success while a filament is unassigned", async () => {
+  // Five filaments all print layer 1: no head can take T4, so it
+  // stays unassigned (firmware maps T4-T31 at print start) and
+  // must never read as covered.
   const v = await load("t4.gcode", [
-    "M83", "M104 S210 T0", "M104 S210 T4", ";LAYER_CHANGE",
+    "M83", ";LAYER_CHANGE",
     "T0", "G1 X10 Y10 E100 F1800",
-    "T4", "G1 X20 Y10 E50000 F1800",
-    ";LAYER_CHANGE", "T4", "G1 X30 Y10 E50000 F1800",
+    "T1", "G1 X20 Y10 E100 F1800",
+    "T2", "G1 X30 Y10 E100 F1800",
+    "T3", "G1 X40 Y10 E100 F1800",
+    "T4", "G1 X50 Y10 E50000 F1800",
   ].join("\n"));
   assert.equal(v.className, "bad");
   assert.match(v.innerHTML, /T4 has no physical head picked/);
   assert.match(v.innerHTML, /NOT covered/);
   assert.doesNotMatch(v.innerHTML, /✅|No relays needed|Every loaded spool covers/);
-  // T4 gets its own picker row, starting unassigned, and export blocks.
   assert.match(el("heads").innerHTML, /data-head="4" data-field="physicalHead"><option value="" selected>Unassigned<\/option>/);
+  assert.match(el("head-cards").innerHTML, /No head picked — not planned, not covered/);
+  assert.doesNotMatch(el("head-cards").innerHTML.split("T4")[1] || "", /Covers it/);
   assert.match(el("warnings").innerHTML, /T4 unassigned/);
   downloads.length = 0; alerts.length = 0;
   el("btn-export-gcode").handlers.click();
   assert.equal(downloads.length, 0);
   assert.match(alerts[0], /T4 has no physical head picked/);
-  // Picking a head plans T4 (here: still infeasible, ~300 g short)
-  // and unblocks export; the verdict no longer says unassigned.
-  setPhysicalHead(4, 2);
-  assert.doesNotMatch(el("verdict").innerHTML, /no physical head picked/);
-  assert.match(el("verdict").innerHTML, /cannot finish/);
-  assert.match(el("head-cards").innerHTML, /Head 2 \(T4\)/);
-  el("btn-export-gcode").handlers.click();
-  assert.equal(downloads.length, 1);
 });
 
 test("file extruding only on T4+ is not reported as 'no extrusion'", async () => {
   const v = await load("only-t4.gcode", [
     "M83", ";LAYER_CHANGE", "T4", "G1 X20 Y10 E50000 F1800",
   ].join("\n"));
-  assert.equal(v.className, "bad");
-  assert.match(v.innerHTML, /T4 has no physical head picked/);
   assert.doesNotMatch(v.innerHTML, /No extrusion found/);
+  // A head is suggested from the layer span; with 0 g entered the
+  // verdict is an honest cannot-finish, not unassigned.
+  assert.match(el("head-cards").innerHTML, /Head 1 \(T4\)/);
+  assert.doesNotMatch(v.innerHTML, /no physical head picked/);
 });
 
 test("T0-T3 indicators use filament hex colours from the file (Kuzuri)", async () => {
@@ -152,7 +150,9 @@ test("black filament stays visible: dashed halo, teal card, legend backgrounds",
   ].join("\n"));
   assert.match(el("chart").innerHTML, /stroke="#e8eefc"[^>]*stroke-dasharray/);
   assert.match(el("chart").innerHTML, /stroke="#000000" stroke-dasharray/);
-  assert.match(el("head-cards").innerHTML, /background:#00C1AE/);
+  // T3 is listed at 0 g: hidden everywhere, named as skipped.
+  assert.doesNotMatch(el("head-cards").innerHTML, /#00C1AE/);
+  assert.match(el("heads").innerHTML, /Skipped unused filaments: T3/);
   assert.match(el("legend").innerHTML, /background:#000000/);
   assert.doesNotMatch(el("legend").innerHTML, /#38bdf8|#fb923c|#2dd4bf/);
 });
@@ -194,14 +194,15 @@ test("Kuzuri: filament total includes T4+ and head picker renders", async () => 
   assert.match(el("heads").innerHTML, /Physical head/);
   assert.match(el("heads").innerHTML, /<option value="3" selected>Head 3<\/option>/);
   assert.match(el("head-cards").innerHTML, /Head 1 \(T0\)/);
-  // T4 row present and unassigned until picked.
-  assert.match(el("heads").innerHTML, /data-head="4" data-field="physicalHead"><option value="" selected>Unassigned<\/option>/);
-  assert.match(el("verdict").innerHTML, /T4 has no physical head picked/);
+  // T3 (0.00 g) is hidden and named as skipped; T4 gets a
+  // suggested head instead of starting unassigned.
+  assert.match(el("heads").innerHTML, /Skipped unused filaments: T3/);
+  assert.doesNotMatch(el("heads").innerHTML, /data-head="3"/);
+  assert.doesNotMatch(el("verdict").innerHTML, /no physical head picked/);
 });
-
-test("duplicate head blocks G-code, job sheet and copy; reset on new file", async () => {
-  // T1 needs only 0.03 g: a tiny filament on a duplicated head must
-  // still block, not slip under a 0.05 g threshold.
+test("overlapping filaments on one head block exports; reset on new file", async () => {
+  // T0 and T1 both print layer 1, so picking both onto Head 1
+  // overlaps: no swap can separate them, however small T1 is.
   const gcode = [
     "; filament used [g] = 3.00, 0.03, 0, 0",
     "M83", ";LAYER_CHANGE",
@@ -209,10 +210,10 @@ test("duplicate head blocks G-code, job sheet and copy; reset on new file", asyn
     "T1", "G1 X20 Y10 E10 F1800",
   ].join("\n");
   await load("dup.gcode", gcode);
-  assert.match(el("heads").innerHTML, />Head 2 \(T1\)</); // chip names picked head
+  assert.match(el("heads").innerHTML, />Head 2 \(T1\)</);
   setPhysicalHead(1, 1);
-  assert.equal(tagEls[1].textContent, "Head 1 (T1)"); // chip follows picker
-  assert.match(el("verdict").innerHTML, /same physical head \(Head 1\)/);
+  assert.equal(tagEls[1].textContent, "Head 1 (T1)");
+  assert.match(el("verdict").innerHTML, /overlap in layers \(Head 1 \(T0 \+ T1\)\)/);
   downloads.length = 0; alerts.length = 0; clipboardWrites.length = 0;
   el("btn-export-gcode").handlers.click();
   el("btn-export-sheet").handlers.click();
@@ -220,28 +221,22 @@ test("duplicate head blocks G-code, job sheet and copy; reset on new file", asyn
   assert.equal(downloads.length, 0, "no G-code or job sheet download");
   assert.equal(clipboardWrites.length, 0, "nothing copied");
   assert.equal(alerts.length, 3);
-  for (const a of alerts) {
-    assert.match(a, /same physical head \(Head 1\)/);
-    assert.doesNotMatch(a, /No plannable/); // alert names the real reason
-  }
-  // Fixing the picker unblocks every export path.
+  for (const a of alerts) assert.match(a, /overlap in layers \(Head 1 \(T0 \+ T1\)\)/);
   setPhysicalHead(1, 2);
   el("btn-export-sheet").handlers.click();
   await el("btn-copy").handlers.click({ target: { textContent: "" } });
   assert.equal(downloads.length, 1);
   assert.equal(clipboardWrites.length, 1);
   assert.match(clipboardWrites[0], /Head 2 \(T1\)/);
-  // A new file resets the picker to identity: no carried duplicate.
   setPhysicalHead(1, 1);
-  assert.match(el("verdict").innerHTML, /same physical head/);
+  assert.match(el("verdict").innerHTML, /overlap in layers/);
   await load("dup2.gcode", gcode);
-  assert.doesNotMatch(el("verdict").innerHTML, /same physical head/);
+  assert.doesNotMatch(el("verdict").innerHTML, /overlap in layers/);
   assert.match(el("heads").innerHTML, />Head 2 \(T1\)</);
   downloads.length = 0;
   el("btn-export-gcode").handlers.click();
   assert.equal(downloads.length, 1);
 });
-
 test("total falls back to planned+T4+ without footer; prime 0 honoured", async () => {
   const base = [
     "; filament used [g] = 1.41, 0.85, 0.20, 0.00, 0.41",
@@ -325,8 +320,8 @@ test("assigned T4 is planned and its pause prompt names the picked head", async 
     "T4", "G1 X20 Y10 E10000 F1800",
     ";LAYER_CHANGE", "T4", "G1 X30 Y10 E10000 F1800",
   ].join("\n"));
-  // Unassigned first: warned, not planned, no pause for T4.
-  assert.match(el("verdict").innerHTML, /T4 has no physical head picked/);
+  // Head 2 is suggested for T4 from the layer spans.
+  assert.match(el("heads").innerHTML, /data-head="4" data-field="physicalHead"><option value="" >Unassigned<\/option><option value="1" >Head 1<\/option><option value="2" selected>Head 2<\/option>/);
   setRemaining(4, 20);
   setPhysicalHead(4, 2);
   assert.doesNotMatch(el("verdict").innerHTML, /no physical head picked/);
@@ -349,4 +344,45 @@ test("assigned T4 is planned and its pause prompt names the picked head", async 
   assert.match(clipboardWrites[0], /purge off the new spool/);
   assert.match(clipboardWrites[0], /unload off the old spool/);
   assert.match(clipboardWrites[0], /not hardware-validated/);
+});
+
+test("shared-head swap end to end: suggested head, swap pause, export", async () => {
+  // T0 prints layer 1 only; T4 starts at layer 3. T4 is suggested
+  // onto Head 1 with a planned spool-swap pause before layer 3.
+  await load("shared.gcode", [
+    "; filament_colour = #FFFFFF;#FEC600;#000000;#00C1AE;#FF0000",
+    "; filament_type = PLA;PLA;PLA;PLA;PLA",
+    "M83", ";LAYER_CHANGE",
+    "T0", "G1 X10 Y10 E100 F1800",
+    "T1", "G1 X20 Y10 E100 F1800",
+    "T2", "G1 X30 Y10 E100 F1800",
+    "T3", "G1 X40 Y10 E100 F1800",
+    ";LAYER_CHANGE",
+    "T1", "G1 X20 Y20 E100 F1800",
+    ";LAYER_CHANGE",
+    "T4", "G1 X50 Y10 E100 F1800",
+    "T1", "G1 X20 Y30 E100 F1800",
+  ].join("\n"));
+  assert.match(el("heads").innerHTML, />Head 1 \(T4\)</);
+  setRemaining(4, 100);
+  assert.match(el("pause-table").innerHTML, /Before layer <b>3<\/b>/);
+  assert.match(el("pause-table").innerHTML, /Head 1 \(T4\)/);
+  assert.match(el("warnings").innerHTML, /put it on its head by hand/);
+  downloads.length = 0;
+  el("btn-export-gcode").handlers.click();
+  assert.equal(downloads.length, 1);
+  const out = await downloads.blob.text();
+  assert.match(out, /shared-head swap on Head 1 \(T4\) before layer 3/);
+  assert.match(out, /Unload T0 spool/);
+  assert.match(out, /M117 Swap Head 1: load T4/);
+});
+
+test("left column is wide enough to read (Kuzuri squished column)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(new URL("../assets/styles.css", import.meta.url), "utf8");
+  assert.doesNotMatch(css, /grid-template-columns:400px/);
+  assert.match(css, /grid-template-columns:minmax\(500px,580px\)/);
+  assert.match(css, /\.wrap\{max-width:1440px/);
+  // Spare rows keep their Grams column (checker regression).
+  assert.match(css, /\.spare-row\{grid-template-columns:minmax\(0,1fr\) 92px 34px\}/);
 });

@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import {
   parseGcode, consumptionCurve, runoutPoint, planRelay, insertPauses,
   mmToGrams, compatibility, formatDuration, FIRMWARE_PURGE_MM_PER_SWAP,
-  FIRST_USE_PRE_EXTRUDE_MM, UNLOAD_MM_PER_SWAP,
+  FIRST_USE_PRE_EXTRUDE_MM, UNLOAD_MM_PER_SWAP, suggestHeadAssignments, filamentWarnings,
 } from "../assets/core.js";
 
 const sample4 = readFileSync(new URL("../samples/sample-4color-dragon-egg.gcode", import.meta.url), "utf8");
@@ -238,7 +238,9 @@ test("planner stays fast when every head is short and spares are tiny", () => {
   // next relay would pause on the same line: only one 1 g spare per
   // head can actually be loaded, each losing the 130 mm new-spool
   // purge plus the 30 mm unload shortfall (old spool empty at the
-  // top, no tail to pay it), leaving 3996 + 4*160mm-worth uncovered.
+  // top, no tail to pay it), leaving 3996 + 4*160mm-worth uncovered,
+  // plus each head's 20 mm first-use pre-extrude (consumed at its
+  // first tool change, so the spare must supply it too).
   const heads = [0, 1, 2, 3].map((tool) => head(tool, 1000, 0));
   const spares = Array.from({ length: 10 }, (_, i) => (
     { id: "s" + i, label: "sp" + i, grams: 1, material: "PLA", color: "Orange", tempC: 210 }));
@@ -246,7 +248,7 @@ test("planner stays fast when every head is short and spares are tiny", () => {
   const plan = planRelay(heads, spares);
   assert.ok(Date.now() - t0 < 1000, "planner must not freeze the UI");
   assert.equal(plan.totalPauses, 4);
-  assert.ok(Math.abs(plan.uncoveredGrams - (3996 + 4 * mmToGrams(FIRMWARE_PURGE_MM_PER_SWAP + UNLOAD_MM_PER_SWAP))) < 1e-9);
+  assert.ok(Math.abs(plan.uncoveredGrams - (3996 + 4 * mmToGrams(FIRMWARE_PURGE_MM_PER_SWAP + UNLOAD_MM_PER_SWAP + FIRST_USE_PRE_EXTRUDE_MM))) < 1e-9);
 });
 
 test("standby temperature does not overwrite the printing temperature", () => {
@@ -501,7 +503,7 @@ test("two spares pausing on the same line: only the last is ever loaded", () => 
     { id: "b", label: "B60", grams: 60, material: "PLA", color: "Red", tempC: 210 },
   ]);
   assert.equal(plan.feasible, false);
-  assert.ok(Math.abs(plan.uncoveredGrams - (50 + mmToGrams(FIRMWARE_PURGE_MM_PER_SWAP + UNLOAD_MM_PER_SWAP))) < 1e-9, plan.uncoveredGrams); // + unload shortfall: old spool empty at the pause
+  assert.ok(Math.abs(plan.uncoveredGrams - (50 + mmToGrams(FIRMWARE_PURGE_MM_PER_SWAP + UNLOAD_MM_PER_SWAP + FIRST_USE_PRE_EXTRUDE_MM))) < 1e-9, plan.uncoveredGrams); // + unload shortfall (old spool empty) + first-use the spare must supply
   assert.equal(plan.totalPauses, 1);
 });
 
@@ -1172,4 +1174,162 @@ test("head picker: T4+ unassigned is not planned; assigned T4 names its head", (
   assert.match(out, /M117 Relay Head 2 \(T4\): load Red spare/);
   assert.match(out, /^M600$/m); // M600 (=PAUSE) is the safe option, not M25
   assert.doesNotMatch(out, /^M25$/m);
+});
+
+test("Kuzuri prime: wipe retracts are ignored, TYPE flag ends at WIPE_TOWER_END", () => {
+  // Snorca counts only positive E on XY tower moves. Signed
+  // counting subtracted the wipe retract on the way out of almost
+  // every tower block (2.20 g shown vs Snorca 2.25 g), and the
+  // TYPE:Prime tower flag stayed on after WIPE_TOWER_END.
+  const g = ["M83", ";LAYER_CHANGE", "T0",
+    ";TYPE:Prime tower", "; WIPE_TOWER_START",
+    "G1 X10 Y10 E10 F1800",
+    "G1 X12 Y10 E-0.4 F1800 ; wipe retract inside the tower",
+    "; WIPE_TOWER_END",
+    ";WIPE_START", "G1 X32.97 Y251.542 E-.4", ";WIPE_END",
+    "G1 X40 Y10 E5 F1800 ; model move after the tower",
+  ].join("\n");
+  assert.equal(parseGcode(g).primeTowerMm, 10);
+});
+
+test("parse: exact first/last layer per filament and existing pauses", () => {
+  const lines = ["M83"];
+  for (let l = 1; l <= 3; l++) {
+    lines.push(";LAYER_CHANGE", "T0", `G1 X${l}0 Y10 E10 F1800`);
+    if (l === 3) lines.push("T4", "G1 X40 Y10 E10 F1800", "M600");
+  }
+  const p = parseGcode(lines.join("\n"));
+  const t0 = p.tools.find((t) => t.tool === 0);
+  const t4 = p.tools.find((t) => t.tool === 4);
+  assert.deepEqual([t0.firstLayer, t0.lastLayer], [1, 3]);
+  assert.deepEqual([t4.firstLayer, t4.lastLayer], [3, 3]);
+  assert.equal(p.existingPauses.length, 1);
+  assert.equal(p.existingPauses[0].command, "M600");
+});
+
+test("suggestHeadAssignments: sequential fifth filament shares a head", () => {
+  // Kuzuri's file shape: white T0 layers 1-16, red T4 layers
+  // 25-32, three more filaments throughout. T4 shares Head 1.
+  const filaments = [
+    { tool: 0, firstLayer: 1, lastLayer: 16 },
+    { tool: 1, firstLayer: 1, lastLayer: 32 },
+    { tool: 2, firstLayer: 1, lastLayer: 32 },
+    { tool: 3, firstLayer: 1, lastLayer: 32 },
+    { tool: 4, firstLayer: 25, lastLayer: 32 },
+  ];
+  assert.deepEqual(suggestHeadAssignments(filaments),
+    { 0: 1, 1: 2, 2: 3, 3: 4, 4: 1 });
+  // Overlapping fifth filament: no head can take it.
+  const overlap = filaments.map((f) => f.tool === 4
+    ? { ...f, firstLayer: 10 } : f);
+  assert.equal(suggestHeadAssignments(overlap)[4], null);
+});
+
+test("shared-head swap: pause in window, purge/unload reserved, export prompts", () => {
+  const curveFor = (first, last, total) => Array.from({ length: 34 }, (_, i) => ({
+    layer: i + 1, line: i * 10, timeSec: i * 60,
+    grams: i + 1 <= first ? 0 : i + 1 > last ? total
+      : total * (i + 1 - first) / (last - first + 1),
+  }));
+  const heads = [
+    { tool: 0, physicalHead: 1, needGrams: 10, remainingGrams: 50, material: "PLA",
+      color: "#FFFFFF", tempC: 210, firstLayer: 1, lastLayer: 16,
+      firstExtrusionLine: 5, lastExtrusionLine: 155, curve: curveFor(1, 16, 10) },
+    { tool: 4, physicalHead: 1, needGrams: 5, remainingGrams: 50, material: "PLA",
+      color: "#FF0000", tempC: 210, firstLayer: 25, lastLayer: 32,
+      firstExtrusionLine: 245, lastExtrusionLine: 315, curve: curveFor(25, 32, 5) },
+  ];
+  const plan = planRelay(heads, []);
+  assert.equal(plan.feasible, true);
+  assert.equal(plan.sharedSwaps, 1);
+  assert.equal(plan.totalPauses, 1);
+  const swap = plan.pauses[0];
+  assert.equal(swap.kind, "shared-swap");
+  assert.equal(swap.layer, 25);
+  assert.deepEqual([swap.windowFirst, swap.windowLast], [17, 25]);
+  assert.ok(Math.abs(swap.purgeGrams - mmToGrams(130)) < 1e-9);
+  assert.ok(Math.abs(swap.unloadGrams - mmToGrams(30)) < 1e-9);
+  assert.ok(plan.warnings.some((w) => /put it on its head by hand/.test(w)));
+  const out = insertPauses(Array(400).fill("G1 X1").join("\n"), plan.pauses, { command: "M600" });
+  assert.match(out, /shared-head swap on Head 1 \(T4\) before layer 25/);
+  assert.match(out, /Unload T0 spool from Head 1 \(T4\), load "#FF0000" \(T4\)/);
+  assert.match(out, /^M600$/m);
+  // Existing pause in the window is reused: prompt only, no
+  // second pause command written.
+  const reused = planRelay(heads, [], { existingPauses: [{ layer: 20, line: 200, command: "M600" }] });
+  assert.equal(reused.pauses[0].existingPause, true);
+  assert.equal(reused.pauses[0].line, 200);
+  const out2 = insertPauses(Array(400).fill("G1 X1").join("\n"), reused.pauses, { command: "M600" });
+  assert.doesNotMatch(out2, /^M600$/m);
+  assert.match(out2, /existing pause in this window is reused/);
+  // Overlapping spans on one head: conflict, never feasible.
+  const clash = planRelay([heads[0], { ...heads[1], firstLayer: 10 }], []);
+  assert.equal(clash.feasible, false);
+  assert.equal(clash.sharedConflicts.length, 1);
+  assert.ok(clash.warnings.some((w) => /cannot share one head/.test(w)));
+});
+
+test("first-use pre-extrude lands at first tool change, not layer 1", () => {
+  // Red prints layers 25-32 and its spool is empty: the relay
+  // pause belongs before layer 25, not "before layer 1, ~0 min
+  // in" (Kuzuri, 20 Dec).
+  const curve = Array.from({ length: 34 }, (_, i) => ({
+    layer: i + 1, line: i * 10, timeSec: i * 60,
+    grams: i + 1 <= 25 ? 0 : Math.min(5, (i + 1 - 25) * 0.8),
+  }));
+  const plan = planRelay(
+    [{ tool: 4, physicalHead: 1, needGrams: 5, remainingGrams: 0, material: "PLA",
+       color: "Red", tempC: 210, firstLayer: 25, lastLayer: 32, curve }],
+    [{ id: "r", label: "Red spare", grams: 50, material: "PLA", color: "Red", tempC: 210 }]);
+  assert.equal(plan.pauses[0].layer, 25);
+  assert.equal(plan.feasible, true);
+});
+
+test("checker: relay at shared-swap stop is not double-charged purge/unload", () => {
+  // Incoming spool empty, spare loaded instead at the swap stop:
+  // one physical load purge (already in the incoming need), no
+  // unload of a spool that was never loaded.
+  const curveFor = (first, last, total) => Array.from({ length: 34 }, (_, i) => ({
+    layer: i + 1, line: i * 10, timeSec: i * 60,
+    grams: i + 1 <= first ? 0 : i + 1 > last ? total
+      : total * (i + 1 - first) / (last - first + 1),
+  }));
+  const heads = [
+    { tool: 0, physicalHead: 1, needGrams: 10, remainingGrams: 50, material: "PLA",
+      color: "White", tempC: 210, firstLayer: 1, lastLayer: 16,
+      firstExtrusionLine: 5, lastExtrusionLine: 155, curve: curveFor(1, 16, 10) },
+    { tool: 4, physicalHead: 1, needGrams: 5, remainingGrams: 0, material: "PLA",
+      color: "Red", tempC: 210, firstLayer: 25, lastLayer: 32,
+      firstExtrusionLine: 245, lastExtrusionLine: 315, curve: curveFor(25, 32, 5) },
+  ];
+  const spareGrams = 5 + mmToGrams(20) + mmToGrams(130) + 0.01;
+  const plan = planRelay(heads, [
+    { id: "r", label: "Red spare", grams: spareGrams, material: "PLA", color: "Red", tempC: 210 },
+  ]);
+  assert.equal(plan.feasible, true, `uncovered ${plan.uncoveredGrams}`);
+  assert.equal(plan.totalPauses, 1);
+  assert.equal(plan.pauses[0].sharedSwapOutgoingTool, 0);
+});
+
+test("checker: print-by-object gets no swap plan; PAUSE_FOO is not a pause", () => {
+  const p = parseGcode([
+    "; print_sequence = by object", "M83", ";LAYER_CHANGE",
+    "T0", "G1 X10 Y10 E10 F1800", "PAUSE_FOO", "PAUSE",
+  ].join("\n"));
+  assert.equal(p.printByObject, true);
+  assert.equal(p.existingPauses.length, 1);
+  assert.ok(filamentWarnings(p).some((w) => /print-by-object/.test(w)));
+  const curve = Array.from({ length: 10 }, (_, i) => ({
+    layer: i + 1, line: i * 10, timeSec: i * 60, grams: i,
+  }));
+  const heads = [
+    { tool: 0, physicalHead: 1, needGrams: 5, remainingGrams: 50, material: "PLA",
+      color: "White", tempC: 210, firstLayer: 1, lastLayer: 3, curve },
+    { tool: 4, physicalHead: 1, needGrams: 5, remainingGrams: 50, material: "PLA",
+      color: "Red", tempC: 210, firstLayer: 5, lastLayer: 8, curve },
+  ];
+  const plan = planRelay(heads, [], { printByObject: true });
+  assert.equal(plan.feasible, false);
+  assert.equal(plan.sharedSwaps, 0);
+  assert.ok(plan.warnings.some((w) => /print-by-object/.test(w)));
 });

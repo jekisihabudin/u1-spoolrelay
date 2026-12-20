@@ -38,8 +38,15 @@ and turns leftover spools from a liability into a plan.
    `M25` — a U1 owner reports it is not safe on the U1 — and an `M25` already in the source file
    is commented out on export, with a warning) with an `M117` prompt naming the head and spool
    to load, inserted *before* the layer in which capacity runs out — never mid-extrusion —
-   plus a Markdown job sheet. Picking the same physical head for two used filaments blocks
-   every export (G-code, job sheet and copied summary) until the picker is fixed.
+   plus a Markdown job sheet. Two used filaments may share a physical head when their layer
+   spans do not overlap: the swap is planned with a pause in the window between the outgoing
+   filament's last layer and the incoming one's first (reusing a pause already in the file
+   when one falls there), with the unload/load purge lengths reserved by spool. Overlapping
+   filaments on one head block every export until the picker is fixed. The shared-head
+   assignment algorithm is adapted from Kuzuri's any2orca `planFilamentSwaps()` (MIT, with
+   permission — see `THIRD_PARTY_NOTICES.md`); first/last layers here are exact from the
+   G-code. Only filaments the print uses are listed; unused ones are hidden and named in one
+   skipped line.
 
 Everything runs locally in the browser. No account, no upload, works offline.
 
@@ -69,7 +76,7 @@ T1 and T3 both run dry, and a 2-colour coaster), and the same files live in
 ## Tests
 
 ```bash
-npm test             # 88 tests, node:test, zero dependencies
+npm test             # 97 tests, node:test, zero dependencies
 ```
 
 Covered: parser totals vs. the slicer metadata trailer, retraction cancellation, absolute-E/G92
@@ -82,7 +89,7 @@ cross-density spare credit (a PLA-CF spare on a PLA head is credited by volume, 
 relative→absolute E mode switches not recounting relative extrusion, `M200` volumetric
 (mm³) E converted by filament cross-section, `G28` homing resetting the position clock,
 pause-block sanitisation, an end-to-end plan on the bundled demo file,
-the UI verdict never claiming success while a used T4+ filament is unassigned,
+the UI verdict never claiming success while a filament is unassigned,
 and real Snapmaker Orca marker order from a U1 owner's file: duplicate layer markers
 (`;LAYER_CHANGE` + `;BEFORE/AFTER_LAYER_CHANGE`) count once, Klipper `M83` relative E
 survives `G90` toolchange blocks, and `; WIPE_TOWER_START/END` bounds the prime tower.
@@ -95,8 +102,12 @@ which falls back to the parsed sum with a warning — explicit prime 0 honoured,
 with 0 g listed still counted), source-file `M25` commented out on export, and the UI blocking all
 exports on a duplicated physical head (including a ≤0.05 g filament) with the picker
 resetting on each new file, prime rib walls after `CP EMPTY GRID END` counting until
-`WIPE_TOWER_END` (1.20 g → 2.24 g on a scaled fixture), T4+ starting unassigned (warned,
-not planned, export blocked) and planning under its picked head once assigned, and the
+`WIPE_TOWER_END` (1.20 g → 2.24 g on a scaled fixture), prime counting positive E only on
+XY moves with wipe retracts ignored (Kuzuri: 2.20 g shown vs Snorca 2.25 g), suggested
+heads from exact layer spans with shared-head swaps planned in their pause window (existing
+M600 reused, overlapping spans blocked), unused filaments hidden with a skipped line, an
+unassigned filament's card never reading "covered", first-use pre-extrude landing at the
+first tool change (a layer-25 filament on 0 g pauses before layer 25, not layer 1), and the
 firmware-length attribution (20 mm first-use on every used filament's need, 30 mm unload
 off the old spool, ~130 mm purge off the new spool).
 
@@ -117,10 +128,12 @@ off the old spool, ~130 mm purge off the new spool).
 - Tool numbers are as sliced and T is not necessarily the physical head: Snapmaker Orca / the
   touchscreen may remap filaments to different physical heads (Fluidd reportedly does not, and
   T4+ there prints from head 1). The firmware maps T0–T31 to heads at print start: every used
-  filament gets a picker row, T0–T3 default to Heads 1–4, and T4+ starts unassigned — warned
-  about, not planned, and blocking export until a head is picked. Assigned T4+ filaments are
-  planned like any other; two used filaments picked onto the same head block export, because
-  shared-head spool-swap sequencing is not modelled. Pause labels, the job sheet and exported
+  used filament gets a picker row with a head suggested from its exact layer span (shared
+  heads included); a filament no head can take stays unassigned — warned about, not planned,
+  and blocking export until a head is picked. Two filaments sharing a head get a planned
+  spool-swap pause, but the incoming filament is not loaded at print start, so it must be
+  put on its head by hand when sending the print (the send screen matches by loaded spool
+  colours), and print-by-object files get no swap plan. Pause labels, the job sheet and exported
   G-code name the picked head — verify the mapping before printing. Displayed filament total is the whole job (slicer footer total when present and
   consistent with the per-filament sum, T4+ included; otherwise the parsed planned+T4+ sum),
   not just the planned T0–T3 sum. Prime tower is a parsed estimate from the file's prime
@@ -135,8 +148,8 @@ off the old spool, ~130 mm purge off the new spool).
   planning guide, not a promise.
 - Firmware filament lengths are taken from the U1 firmware v2.2.0 source and have not yet
   been weighed or hardware-validated by us; your firmware/profile may purge more or less.
-  Attribution: 20 mm first-use pre-extrude once per filament per print (included in every
-  used filament's need from the start), 30 mm unload off the old spool per swap (paid from
+  Attribution: 20 mm first-use pre-extrude once per filament per print (in every used
+  filament's need, consumed at its first tool change), 30 mm unload off the old spool per swap (paid from
   the stranded tail at the layer-boundary pause first; only a shortfall beyond that tail is
   deducted from coverage), and ~130 mm purge off the new spool per swap. Lengths are charged
   by filament length, so denser materials reserve more grams. Clearing the purge field in
