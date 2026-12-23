@@ -36,9 +36,11 @@ and turns leftover spools from a liability into a plan.
    spare that only just covers the deficit on paper is not called feasible.
 4. **Exports** pause-ready G-code (`PAUSE` / `M600`, your choice; SpoolRelay does not add new
    `M25` — a U1 owner reports it is not safe on the U1 — and an `M25` already in the source file
-   is commented out on export, with a warning) with an `M117` prompt naming the head and spool
-   to load, inserted *before* the layer in which capacity runs out — never mid-extrusion —
-   plus a Markdown job sheet. Two used filaments may share a physical head when their layer
+   is commented out on export, with a warning), inserted *before* the layer in which capacity
+   runs out — never mid-extrusion — plus a Markdown job sheet naming the head and spool to
+   load at each pause. The exported G-code also carries an `M117` line with that instruction,
+   but on a real U1 print (see Hardware validation) the touchscreen did **not** display it —
+   follow the job sheet, not the screen. Two used filaments may share a physical head when their layer
    spans do not overlap: the swap is planned with a pause in the window between the outgoing
    filament's last layer and the incoming one's first (reusing a pause already in the file
    when one falls there), with the unload/load purge lengths reserved by spool. Overlapping
@@ -111,12 +113,23 @@ first tool change (a layer-25 filament on 0 g pauses before layer 25, not layer 
 firmware-length attribution (20 mm first-use on every used filament's need, 30 mm unload
 off the old spool, ~130 mm purge off the new spool).
 
+## Hardware validation
+
+I don't own a U1. **Kuzuri**, a U1 owner, ran a real print with SpoolRelay's shared-head swap
+plan in Dec 2026: white (T0) and teal (T3) shared head 1, the print paused after layer 36 for
+the spool swap, and the swap worked — about 3 minutes of printer time plus the human swap time.
+Videos: https://youtu.be/n8rMVGPZgnI and https://youtu.be/Ef6pDGhfy0I . One finding from that
+print: the `M117` prompt is **not shown on the U1 touchscreen**, so the job sheet in the app is
+the instruction to follow at each pause. Thank you, Kuzuri — the planner also adapts his
+any2orca `planFilamentSwaps()` (MIT, see `THIRD_PARTY_NOTICES.md`).
+
 ## Honest limits
 
-- Built and tested **without a physical U1**, against Snapmaker Orca-style G-code structure and
-  bundled demo files. The bundled demos are **synthetic planner fixtures, not printable slices**
-  (extrusion geometry is not realistic) — validate on a small file you sliced yourself. If you own a U1, a validation print of the exported pause G-code is the single
-  most valuable contribution — please report the result.
+- Built without a physical U1 of my own, against Snapmaker Orca-style G-code structure and
+  bundled demo files; the shared-head swap above is the one real-hardware print so far, not a
+  blanket guarantee for every file/profile. The bundled demos are **synthetic planner
+  fixtures, not printable slices** (extrusion geometry is not realistic) — validate on a small
+  file you sliced yourself, and please report the result.
 - Colours, material types and densities are read from the file's settings block, and gram totals
   prefer the slicer's own footer figures (curve scaled to end exactly there); a filament listed
   at 0 g is marked unused and excluded from the relay plan. Consumption is each head's peak net
@@ -128,7 +141,7 @@ off the old spool, ~130 mm purge off the new spool).
 - Tool numbers are as sliced and T is not necessarily the physical head: Snapmaker Orca / the
   touchscreen may remap filaments to different physical heads (Fluidd reportedly does not, and
   T4+ there prints from head 1). The firmware maps T0–T31 to heads at print start: every used
-  used filament gets a picker row with a head suggested from its exact layer span (shared
+  filament gets a picker row with a head suggested from its exact layer span (shared
   heads included); a filament no head can take stays unassigned — warned about, not planned,
   and blocking export until a head is picked. Two filaments sharing a head get a planned
   spool-swap pause, but the incoming filament is not loaded at print start, so it must be
@@ -147,7 +160,8 @@ off the old spool, ~130 mm purge off the new spool).
 - Print-time estimates derive from feedrates and ignore acceleration, so treat "≈35 min in" as a
   planning guide, not a promise.
 - Firmware filament lengths are taken from the U1 firmware v2.2.0 source and have not yet
-  been weighed or hardware-validated by us; your firmware/profile may purge more or less.
+  been weighed by us (the validated swap print did not weigh purge); your firmware/profile
+  may purge more or less.
   Attribution: 20 mm first-use pre-extrude once per filament per print (in every used
   filament's need, consumed at its first tool change), 30 mm unload off the old spool per swap (paid from
   the stranded tail at the layer-boundary pause first; only a shortfall beyond that tail is
