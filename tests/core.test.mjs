@@ -1333,3 +1333,144 @@ test("checker: print-by-object gets no swap plan; PAUSE_FOO is not a pause", () 
   assert.equal(plan.sharedSwaps, 0);
   assert.ok(plan.warnings.some((w) => /print-by-object/.test(w)));
 });
+
+test("double-PAUSE: two heads out at the same layer export one pause command", () => {
+  // Kuzuri PM 23 Dec: both prompts belong at the one stop, but a
+  // second PAUSE right after the first makes the user resume
+  // straight into another pause.
+  const curve = Array.from({ length: 11 }, (_, i) => ({
+    layer: i + 1, line: i * 10, timeSec: i * 60, grams: i * 10,
+  }));
+  const heads = [0, 1].map((t) => ({
+    tool: t, physicalHead: t + 1, needGrams: 100, remainingGrams: 15,
+    material: "PLA", color: "#111111", tempC: 210,
+    firstLayer: 1, lastLayer: 11, curve,
+  }));
+  const spares = [0, 1].map((i) => ({
+    id: "s" + i, label: "spare" + i, grams: 200,
+    material: "PLA", color: "#111111", tempC: 210,
+  }));
+  const plan = planRelay(heads, spares);
+  assert.equal(plan.totalPauses, 2);
+  assert.equal(plan.pauses[0].line, plan.pauses[1].line);
+  const out = insertPauses(Array(200).fill("G1 X1").join("\n"), plan.pauses);
+  assert.equal(out.split("\n").filter((l) => l === "PAUSE").length, 1);
+  assert.match(out, /same stop as the pause above/);
+  assert.match(out, /spare0/);
+  assert.match(out, /spare1/);
+});
+
+test("double-PAUSE: relay reuses a slicer pause already at the swap layer", () => {
+  // Snorca writes M600 just after the layer marker where Kuzuri
+  // adds a pause; the relay used to insert its own PAUSE one
+  // line earlier, so resume ran straight into the M600.
+  const g = ["M83", ";LAYER_CHANGE", "T0", "G1 X10 Y10 E300 F1800",
+    ";LAYER_CHANGE", "M600", "G1 X20 Y10 E300 F1800",
+    ";LAYER_CHANGE", "G1 X30 Y10 E300 F1800"].join("\n");
+  const p = parseGcode(g);
+  assert.equal(p.existingPauses.length, 1);
+  const plan = planRelay(
+    [{ tool: 0, physicalHead: 1, needGrams: 30, remainingGrams: 1,
+       material: "PLA", color: "#111111", tempC: 210,
+       firstLayer: 1, lastLayer: 3, curve: consumptionCurve(p, 0) }],
+    [{ id: "s", label: "spare", grams: 100, material: "PLA", color: "#111111", tempC: 210 }],
+    { existingPauses: p.existingPauses });
+  assert.equal(plan.pauses.length, 1);
+  assert.equal(plan.pauses[0].existingPause, true);
+  assert.equal(plan.pauses[0].line, p.existingPauses[0].line);
+  const out = insertPauses(g, plan.pauses);
+  assert.equal(out.split("\n").filter((l) => /^(PAUSE|M600)$/.test(l)).length, 1);
+  assert.match(out, /existing pause in this window is reused/);
+  // Defence in depth: even unflagged, inserting at a line that
+  // already is a pause adds no second command.
+  const direct = insertPauses("G1 X1\nPAUSE\nG1 X2",
+    [{ tool: 0, spareLabel: "x", layer: 2, line: 1 }]);
+  assert.equal(direct.split("\n").filter((l) => l === "PAUSE").length, 1);
+});
+
+test("double-PAUSE: mid-layer M600 far from the boundary is NOT reused by a relay", () => {
+  // Reviewer 23 Dec: forward reuse had no distance bound, so an
+  // M600 deep inside the runout layer was adopted as the relay
+  // stop and the spool ran dry ~44 g before the printer paused.
+  // Layer 2 spans lines 10–999 and 10→100 g; the loaded spool
+  // (15 g) empties early in it, the M600 sits at line 500.
+  const curve = [
+    { layer: 1, line: 0, timeSec: 0, grams: 0 },
+    { layer: 2, line: 10, timeSec: 60, grams: 10 },
+    { layer: 3, line: 1000, timeSec: 3600, grams: 100 },
+    { layer: 4, line: 1010, timeSec: 3660, grams: 110 },
+  ];
+  const head = { tool: 0, physicalHead: 1, needGrams: 100, remainingGrams: 15,
+    material: "PLA", color: "#111111", tempC: 210,
+    firstLayer: 1, lastLayer: 4, curve };
+  const spare = { id: "s", label: "spare", grams: 200,
+    material: "PLA", color: "#111111", tempC: 210 };
+
+  const far = planRelay([head], [spare],
+    { existingPauses: [{ layer: 2, line: 500, command: "M600" }] });
+  assert.equal(far.pauses.length, 1);
+  assert.ok(!far.pauses[0].existingPause, "far mid-layer M600 must not be reused");
+  assert.equal(far.pauses[0].line, 10, "relay PAUSE stays at the layer boundary");
+  assert.equal(far.pauses[0].layer, 2);
+  const farLines = Array(1010).fill("G1 X1");
+  farLines[10] = ";LAYER_CHANGE";
+  farLines[500] = "M600";
+  const farOut = insertPauses(farLines.join("\n"), far.pauses).split("\n");
+  // Two stops, far apart — not a double-pause: the relay's own
+  // PAUSE at the boundary, then the file's own M600 much later.
+  assert.equal(farOut.filter((l) => l === "PAUSE").length, 1);
+  assert.equal(farOut.filter((l) => l === "M600").length, 1);
+  assert.ok(farOut.indexOf("PAUSE") < farOut.indexOf(";LAYER_CHANGE"));
+  assert.ok(farOut.indexOf("M600") - farOut.indexOf("PAUSE") > 400);
+
+  // One line after the marker is still the same boundary stop:
+  // reused, prompt only, exactly one pause command exported.
+  const near = planRelay([head], [spare],
+    { existingPauses: [{ layer: 2, line: 11, command: "M600" }] });
+  assert.equal(near.pauses.length, 1);
+  assert.equal(near.pauses[0].existingPause, true);
+  assert.equal(near.pauses[0].line, 11);
+  assert.equal(near.pauses[0].layer, 2);
+  assert.equal(near.pauses[0].timeSec, 60);
+  const nearLines = Array(1010).fill("G1 X1");
+  nearLines[10] = ";LAYER_CHANGE";
+  nearLines[11] = "M600";
+  const nearOut = insertPauses(nearLines.join("\n"), near.pauses);
+  assert.equal(nearOut.split("\n").filter((l) => /^(PAUSE|M600)$/.test(l)).length, 1);
+  assert.match(nearOut, /existing pause in this window is reused/);
+});
+
+test("double-PAUSE: backward reuse reports the pause's layer/time; PAUSE spellings recognised", () => {
+  const curve = [
+    { layer: 1, line: 0, timeSec: 0, grams: 0 },
+    { layer: 2, line: 10, timeSec: 60, grams: 10 },
+    { layer: 3, line: 1000, timeSec: 3600, grams: 100 },
+    { layer: 4, line: 1010, timeSec: 3660, grams: 110 },
+  ];
+  const head = { tool: 0, physicalHead: 1, needGrams: 100, remainingGrams: 15,
+    material: "PLA", color: "#111111", tempC: 210,
+    firstLayer: 1, lastLayer: 4, curve };
+  const spare = { id: "s", label: "spare", grams: 200,
+    material: "PLA", color: "#111111", tempC: 210 };
+  // Pause two lines before the layer-2 marker: reused, and
+  // reported where it actually is (layer 1, curve time 0),
+  // like a shared-head swap — not at the boundary it precedes.
+  const back = planRelay([head], [spare],
+    { existingPauses: [{ layer: 1, line: 8, command: "PAUSE" }] });
+  assert.equal(back.pauses[0].existingPause, true);
+  assert.equal(back.pauses[0].line, 8);
+  assert.equal(back.pauses[0].layer, 1);
+  assert.equal(back.pauses[0].timeSec, 0);
+
+  // Inserting at a line that already pauses adds no second
+  // command, whatever the spelling; PAUSE_FOO is not a pause.
+  for (const spelling of ["PAUSE; swap now", "N42 PAUSE*17"]) {
+    const out = insertPauses(`G1 X1\n${spelling}\nG1 X2`,
+      [{ tool: 0, spareLabel: "x", layer: 2, line: 1 }]);
+    assert.equal(out.split("\n").filter((l) => l === "PAUSE").length, 0, spelling);
+    assert.ok(out.split("\n").includes(spelling), spelling);
+  }
+  const foo = insertPauses("G1 X1\nPAUSE_FOO\nG1 X2",
+    [{ tool: 0, spareLabel: "x", layer: 2, line: 1 }]);
+  assert.equal(foo.split("\n").filter((l) => l === "PAUSE").length, 1);
+});

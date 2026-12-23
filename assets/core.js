@@ -1358,6 +1358,51 @@ export function planRelay(heads, spares, options = {}) {
       pauses.push(event);
     }
   }
+  // Relay pauses reuse a pause already in the file at the same
+  // layer boundary, exactly as shared-head swaps do above: a
+  // slicer pause added at the swap layer (Snorca writes M600
+  // just after the layer marker) otherwise sat one line after
+  // the inserted PAUSE, so the printer paused, the user resumed,
+  // and it immediately paused again (double-PAUSE, Kuzuri PM
+  // 23 Dec). The prompt moves to the existing pause's line and
+  // no second pause command is written. A pause a few lines
+  // before the marker is the same boundary from the other side.
+  // The forward side is bounded the same way (≤3 lines): an
+  // M600 deep inside the layer is NOT the boundary stop — the
+  // spool would run dry long before reaching it (reviewer,
+  // 23 Dec: ~44 g past empty), so the relay keeps its own
+  // PAUSE at the boundary and the mid-layer pause stays a
+  // separate, later stop.
+  for (const p of pauses) {
+    if (p.kind !== "relay" || p.existingPause) continue;
+    const reuse = existingPauses.find((ep) =>
+      Number.isInteger(ep.line) &&
+      ((ep.layer === p.layer && ep.line >= p.line && ep.line - p.line <= 3) ||
+       (ep.layer >= p.layer - 1 && ep.line < p.line && p.line - ep.line <= 3)));
+    if (reuse) {
+      p.line = reuse.line;
+      p.existingPause = true;
+      // Report the reused pause where it actually is, as the
+      // shared-head swap above does — but only from data we
+      // have: the pause's own layer/time if recorded, else the
+      // head's consumption curve point for that layer. Never
+      // invent a time the file did not give us.
+      if (Number.isInteger(reuse.layer) && reuse.layer >= 1) {
+        p.layer = reuse.layer;
+        if (Number.isFinite(reuse.timeSec)) {
+          p.timeSec = reuse.timeSec;
+        } else {
+          let headIdx = headPlans.findIndex((hp) => hp.events.includes(p));
+          if (headIdx < 0) headIdx = heads.findIndex((h) => h.tool === p.tool);
+          const reusePt = headIdx >= 0
+            ? (curves[headIdx] || []).find((pt) => pt.layer === reuse.layer) : null;
+          if (reusePt && Number.isFinite(reusePt.timeSec)) p.timeSec = reusePt.timeSec;
+        }
+      } else if (Number.isFinite(reuse.timeSec)) {
+        p.timeSec = reuse.timeSec;
+      }
+    }
+  }
   pauses.sort((a, b) => (a.line ?? Infinity) - (b.line ?? Infinity)
     || (a.timeSec ?? Infinity) - (b.timeSec ?? Infinity));
   const warnings = [];
@@ -1476,7 +1521,30 @@ export function insertPauses(text, pauses, { command = "PAUSE" } = {}) {
   const out = [];
   for (let i = 0; i <= lines.length; i++) {
     if (byLine.has(i)) {
-      for (const p of byLine.get(i)) {
+      // One physical stop per line, however many swaps land on
+      // it (two heads running out at the same layer, a relay
+      // beside a shared-head swap): every prompt is written,
+      // but only one pause command — a second PAUSE right after
+      // the first makes the user resume straight into another
+      // pause (double-PAUSE, Kuzuri PM 23 Dec). If any prompt
+      // reuses a pause already in the file, or the line at the
+      // insertion point is itself a PAUSE/M600, that existing
+      // command is the stop and none is added.
+      const group = byLine.get(i);
+      // "PAUSE; comment" and host-numbered/checksummed
+      // "N42 PAUSE*17" are the same stop too (the parser
+      // already normalises both spellings); PAUSE_FOO is not.
+      const lineIsPause = i < lines.length &&
+        /^\s*(?:N\d+\s*)?(?:M600(?![\d.])|PAUSE(?:[\s;*]|$))/i.test(lines[i]);
+      let commandWritten = lineIsPause || group.some((p) => p.existingPause);
+      for (const p of group) {
+        const writeCommand = !commandWritten;
+        commandWritten = true;
+        const pauseLines = p.existingPause
+          ? [`; (existing pause in this window is reused)`]
+          : writeCommand
+            ? [safeCommand]
+            : [`; (same stop as the pause above — load this spool too, then resume once)`];
         const label = cleanLabel(p.spareLabel);
         // Physical head (user-picked, T may be remapped) is what the
         // operator must load; only a plain 1–4 integer is written.
@@ -1494,7 +1562,7 @@ export function insertPauses(text, pauses, { command = "PAUSE" } = {}) {
             `; --- U1 SpoolRelay: shared-head swap on ${where} before layer ${p.layer} ---`,
             `; Unload T${outTool} spool from ${where}, load "${label}" (T${p.tool}), then resume.`,
             `M117 Swap ${head ? `Head ${head}` : "T" + p.tool}: load T${p.tool} ${label}`.slice(0, 60),
-            ...(p.existingPause ? [`; (existing pause in this window is reused)`] : [safeCommand]),
+            ...pauseLines,
             `; --- end SpoolRelay pause ---`
           );
         } else {
@@ -1505,7 +1573,7 @@ export function insertPauses(text, pauses, { command = "PAUSE" } = {}) {
             `; --- U1 SpoolRelay: ${where} spool relay before layer ${p.layer} ---`,
             `; Load spare spool "${label}" on ${where}, then resume.${swapNote}`,
             `M117 Relay ${head ? `Head ${head} (T${p.tool})` : "T" + p.tool}: load ${label}`.slice(0, 60),
-            ...(p.existingPause ? [`; (existing pause in this window is reused)`] : [safeCommand]),
+            ...pauseLines,
             `; --- end SpoolRelay pause ---`
           );
         }
